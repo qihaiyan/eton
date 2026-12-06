@@ -157,6 +157,7 @@ typedef struct MdFonts {
     HFONT h[6];
     HFONT mono;
     HFONT sm;
+    HFONT scr, scrBold, scrEmph, scrBoldemph;
     HFONT mathIt, mathUp, mathItS, mathUpS, mathItSS, mathUpSS;
     int  lineH;
 } MdFonts;
@@ -164,6 +165,7 @@ typedef struct MdTheme {
     COLORREF bg, fg, fgMuted;
     COLORREF head;
     COLORREF link;
+    COLORREF markBg;
     COLORREF quoteBar;
     COLORREF codeBg, codeBorder, codeFg;
     COLORREF synKw, synStr, synCom, synNum, synPre;
@@ -188,7 +190,9 @@ enum { STY_BOLD = 1, STY_EM = 2, STY_CODE = 4, STY_STRIKE = 8,
        STY_LINK = 16, STY_IMG = 32, STY_BR = 64,
        STY_MATH = 128, STY_MATHDISP = 256,
        STY_KW = 512, STY_STR = 1024, STY_COM = 2048, STY_NUM = 4096,
-       STY_PRE = 8192 };
+       STY_PRE = 8192, STY_MARK = 16384, STY_SUP = 32768, STY_SUB = 65536,
+       STY_TOC = 131072 };
+const wchar_t* MdEmoji_Lookup(const char* name, int len);
 typedef struct MdRun {
     wchar_t* text;
     unsigned style;
@@ -200,18 +204,21 @@ typedef struct MdRun {
 typedef struct MdBlock MdBlock;
 typedef enum {
     MDB_P, MDB_H, MDB_CODE, MDB_HTML, MDB_HR,
-    MDB_QUOTE, MDB_UL, MDB_OL, MDB_LI, MDB_TABLE
+    MDB_QUOTE, MDB_UL, MDB_OL, MDB_LI, MDB_TABLE, MDB_TOC
 } MdBlockType;
 struct MdBlock {
     int type;
     MdRun* runs; int nRuns, capRuns;
     int level;
+    int anchor;
+    int anchorY;
     wchar_t* code; int codeLen;
     CodeSpan* hl; int hlN;
     char* mmdSrc; int mmdSrcLen;
     char fenceLang[24];
     MermaidDiagram* diag;
     BOOL isTask; wchar_t taskMark;
+    int taskOff;
     int itemNum; wchar_t itemDelim;
     BOOL tight;
     int nCols, nRows;
@@ -248,7 +255,7 @@ MathBox* Math_Build(const wchar_t* latex);
 void  Math_Free(MathBox* b);
 void  Math_Measure(MathBox* b, HDC hdc, const MdFonts* f);
 void  Math_MeasureCacheReset(void);
-void  MdNormalizeMathDelims(char* utf8, DWORD* len);
+int   MdNormalizeMathDelims(char* utf8, DWORD* len, int** shrinkAt);
 void  Math_Draw(const MathBox* b, HDC hdc, int x, int yBase,
                 const MdTheme* th, const MdFonts* f);
 int   Math_Width(const MathBox* b);
@@ -272,6 +279,8 @@ void MdView_OnZoom(void);
 void MdView_RefreshIfActive(int index);
 void MdView_SoftRefresh(void);
 void MdView_Reset(void);
+BOOL MdView_SaveBitmapPng(HBITMAP hbmp, const wchar_t* path);
+void MdView_ShowSourcePos(int doc, int pos);
 typedef struct { int start, end; } MdSrcBlock;
 int  MdEditScanBlocks(const char* utf8, int len, MdSrcBlock** out);
 BOOL MdEdit_Active(void);
@@ -282,6 +291,7 @@ BOOL MdEdit_OpenAt(int doc, int blkIdx, int caretLine, BOOL caretEnd, int caretC
 void MdEdit_BeginNewRange(int doc, const RECT* rcMain);
 BOOL MdEdit_OnNotify(LPARAM lp);
 void MdEdit_Tick(void);
+void MdEdit_ToggleTask(int doc, int pos);
 int  MdView_BlockCount(void);
 BOOL MdView_BlockRect(int blk, RECT* rcMain);
 void MdView_EnsureVisibleDocY(int y0, int y1);
@@ -317,6 +327,10 @@ void FileDiff_Run(void);
 void MdImg_Init(HWND notifyWnd);
 BOOL MdImg_CachePath(const wchar_t* url, wchar_t* out, int cch);
 void MdImg_Ensure(const wchar_t* url);
+BOOL MdPaste_IsImageFile(const wchar_t* path);
+BOOL MdPaste_CanPaste(void);
+BOOL MdPaste_HandlePaste(HWND hed);
+BOOL MdPaste_InsertImageFile(HWND hed, const wchar_t* path);
 double Editor_SyncScrollFromPreview(double frac);
 void MdExport_Html(void);
 void MdExport_Pdf(void);

@@ -262,10 +262,10 @@ static BOOL SnapshotStillValid(void) {
     free(cur);
     return ok;
 }
-static BOOL RescanRange(int blk, int* start, int* end) {
+static BOOL RescanDocRange(int doc, int blk, int* start, int* end) {
     if (blk < 0 || blk >= MdView_BlockCount()) return FALSE;
     DWORD len = 0;
-    char* u8 = Editor_GetTextUtf8(E.doc, &len);
+    char* u8 = Editor_GetTextUtf8(doc, &len);
     if (!u8) return FALSE;
     MdSrcBlock* bs = NULL;
     int n = MdEditScanBlocks(u8, (int)len, &bs);
@@ -274,6 +274,9 @@ static BOOL RescanRange(int blk, int* start, int* end) {
     free(bs);
     free(u8);
     return ok;
+}
+static BOOL RescanRange(int blk, int* start, int* end) {
+    return RescanDocRange(E.doc, blk, start, end);
 }
 static BOOL ApplyCommit(void) {
     if (!E.hed || E.doc < 0 || E.doc >= g_docCount) return FALSE;
@@ -394,6 +397,20 @@ BOOL MdEdit_OnNotify(LPARAM lp) {
 static void MergePrev(int doc, int blk);
 static LRESULT CALLBACK OverlaySubclassProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
                                             UINT_PTR id, DWORD_PTR ref) {
+    BOOL paste = (E.doc >= 0 && msg == WM_PASTE);
+    if (E.doc >= 0 && msg == WM_KEYDOWN) {
+        if (wp == 'V' || wp == 'v') paste = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        else if (wp == VK_INSERT) paste = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    }
+    if (paste && !IsClipboardFormatAvailable(CF_UNICODETEXT) && MdPaste_CanPaste()) {
+        int doc = E.doc, blk = E.blk, s = 0, t = 0;
+        HWND hed = g_docs[doc].hwndEdit;
+        MdEdit_Commit(TRUE);
+        MdView_SoftRefresh();
+        if (RescanDocRange(doc, blk, &s, &t)) SendMessage(hed, SCI_SETSEL, t, t);
+        MdPaste_HandlePaste(hed);
+        return 0;
+    }
     if (E.doc >= 0 && msg == WM_KEYDOWN) {
         if (wp == VK_ESCAPE) {
             MdEdit_Commit(TRUE);
@@ -583,4 +600,24 @@ void MdEdit_Restyle(void) {
 }
 BOOL MdEdit_Active(void) {
     return E.doc >= 0;
+}
+void MdEdit_ToggleTask(int doc, int pos) {
+    if (doc < 0 || doc >= g_docCount) return;
+    HWND hed = g_docs[doc].hwndEdit;
+    if (!hed || pos < 0 || pos >= (int)SendMessage(hed, SCI_GETLENGTH, 0, 0)) return;
+    char cur[2] = { 0, 0 };
+    struct Sci_TextRange tr;
+    tr.chrg.cpMin = pos;
+    tr.chrg.cpMax = pos + 1;
+    tr.lpstrText = cur;
+    if (SendMessage(hed, SCI_GETTEXTRANGE, 0, (LPARAM)&tr) != 1) return;
+    if (cur[0] != ' ' && cur[0] != 'x' && cur[0] != 'X') return;
+    LRESULT selA = SendMessage(hed, SCI_GETANCHOR, 0, 0);
+    LRESULT selC = SendMessage(hed, SCI_GETCURRENTPOS, 0, 0);
+    SendMessage(hed, SCI_BEGINUNDOACTION, 0, 0);
+    SendMessage(hed, SCI_SETTARGETRANGE, pos, pos + 1);
+    SendMessage(hed, SCI_REPLACETARGET, 1, (LPARAM)(cur[0] == ' ' ? "x" : " "));
+    SendMessage(hed, SCI_ENDUNDOACTION, 0, 0);
+    SendMessage(hed, SCI_SETSEL, selA, selC);
+    MdView_SoftRefresh();
 }

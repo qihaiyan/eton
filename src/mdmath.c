@@ -494,12 +494,15 @@ static MathBox* MathParseRow(MScan* s, int level) {
     }
     return row;
 }
-void MdNormalizeMathDelims(char* s, DWORD* len) {
+int MdNormalizeMathDelims(char* s, DWORD* len, int** shrinkAt) {
     DWORD n = *len;
     DWORD r = 0, i = 0;
     BOOL inFence = FALSE;
     BOOL lineOnlySpace = TRUE;
     int bs = 0;
+    int* shr = NULL;
+    int nShr = 0, capShr = 0;
+    BOOL record = (shrinkAt != NULL);
     while (i < n) {
         char c = s[i];
         if (c == '\n') {
@@ -519,8 +522,18 @@ void MdNormalizeMathDelims(char* s, DWORD* len) {
                 (s[i + 1] == '(' || s[i + 1] == '[' ||
                  s[i + 1] == ')' || s[i + 1] == ']') &&
                 ((bs + 1) & 1)) {
+                BOOL shrink = (s[i + 1] == '(' || s[i + 1] == ')');
+                if (shrink && record) {
+                    if (nShr >= capShr) {
+                        int nc = capShr ? capShr * 2 : 16;
+                        int* nv = (int*)realloc(shr, (size_t)nc * sizeof(int));
+                        if (!nv) { free(shr); shr = NULL; nShr = 0; record = FALSE; }
+                        else { shr = nv; capShr = nc; }
+                    }
+                    if (record) shr[nShr++] = (int)r;
+                }
                 s[r++] = '$';
-                if (s[i + 1] == '[' || s[i + 1] == ']') s[r++] = '$';
+                if (!shrink) s[r++] = '$';
                 i += 2;
                 bs = 0;
                 continue;
@@ -535,6 +548,8 @@ void MdNormalizeMathDelims(char* s, DWORD* len) {
     }
     if (r < n) s[r] = '\0';
     *len = r;
+    if (shrinkAt) *shrinkAt = shr;
+    return shrinkAt ? nShr : 0;
 }
 MathBox* Math_Build(const wchar_t* latex) {
     if (!latex || !*latex) return NULL;

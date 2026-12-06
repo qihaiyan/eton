@@ -3,6 +3,7 @@
 #include "nanosvg.h"
 #include "nanosvgrast.h"
 #include "dwtext.h"
+#include <wctype.h>
 #ifndef WM_MOUSEHWHEEL
 #define WM_MOUSEHWHEEL 0x020E
 #endif
@@ -12,6 +13,7 @@ typedef struct MdFrag {
     MdRun* run;
     const wchar_t* s; int len;
     int x, w;
+    int dy, asc, h;
 } MdFrag;
 typedef struct MdLine {
     int y, h, asc;
@@ -32,6 +34,7 @@ typedef struct MdItem {
     MdRun* mathRun;
     MdRun* ownRun;
     wchar_t* href;
+    int taskOff;
 } MdItem;
 typedef struct { int item, line, frag, ch; } MdPos;
 static int PosCmp(MdPos a, MdPos b) {
@@ -94,6 +97,7 @@ static int  (WINAPI* p_GdipFlush)(GpGraphics*, int);
 static int  (WINAPI* p_GdipCreateBitmapFromGraphics)(int, int, GpGraphics*, GpImage**);
 static int  (WINAPI* p_GdipGetImageGraphicsContext)(GpImage*, GpGraphics**);
 static int  (WINAPI* p_GdipCreateBitmapFromScan0)(int, int, int, int, void*, GpImage**);
+static int  (WINAPI* p_GdipSaveImageToFile)(GpImage*, const WCHAR*, const GUID*, const void*);
 static BOOL s_gdipOk = FALSE;
 static void GdipInit(void) {
     HMODULE g = LoadLibraryW(L"gdiplus.dll");
@@ -112,12 +116,47 @@ static void GdipInit(void) {
     p_GdipCreateBitmapFromGraphics = (void*)GetProcAddress(g, "GdipCreateBitmapFromGraphics");
     p_GdipGetImageGraphicsContext = (void*)GetProcAddress(g, "GdipGetImageGraphicsContext");
     p_GdipCreateBitmapFromScan0 = (void*)GetProcAddress(g, "GdipCreateBitmapFromScan0");
+    p_GdipSaveImageToFile = (void*)GetProcAddress(g, "GdipSaveImageToFile");
     if (!p_GdipStartup || !p_GdipCreateBitmapFromFile) return;
     GdipStartupInput si;
     ZeroMemory(&si, sizeof(si));
     si.GdiplusVersion = 1;
     ULONG_PTR tok = 0;
     if (p_GdipStartup(&tok, &si, NULL) == 0) s_gdipOk = TRUE;
+}
+BOOL MdView_SaveBitmapPng(HBITMAP hbmp, const wchar_t* path) {
+    if (!s_gdipOk) GdipInit();
+    if (!s_gdipOk || !p_GdipCreateBitmapFromScan0 || !p_GdipSaveImageToFile) return FALSE;
+    BITMAP bm;
+    if (!GetObjectW(hbmp, sizeof(bm), &bm) || bm.bmWidth <= 0 || bm.bmHeight <= 0) return FALSE;
+    if ((long long)bm.bmWidth * (long long)bm.bmHeight > 64ll * 1024 * 1024) return FALSE;
+    int w = bm.bmWidth, h = bm.bmHeight;
+    BYTE* px = (BYTE*)malloc((size_t)w * h * 4);
+    if (!px) return FALSE;
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    HDC hdc = GetDC(NULL);
+    int lines = GetDIBits(hdc, hbmp, 0, (UINT)h, px, &bi, DIB_RGB_COLORS);
+    ReleaseDC(NULL, hdc);
+    BOOL ok = FALSE;
+    if (lines == h) {
+        for (BYTE* p = px, *end = px + (size_t)w * h * 4; p < end; p += 4) p[3] = 255;
+        static const GUID clsidPng = {
+            0x557cf406, 0x1a04, 0x11d3, { 0x9a, 0x73, 0x00, 0x00, 0xf8, 0x1e, 0xf3, 0x2e }
+        };
+        GpImage* img = NULL;
+        if (p_GdipCreateBitmapFromScan0(w, h, w * 4, 0x26200A, px, &img) == 0 && img) {
+            ok = (p_GdipSaveImageToFile(img, path, &clsidPng, NULL) == 0);
+            p_GdipDisposeImage(img);
+        }
+    }
+    free(px);
+    return ok;
 }
 typedef struct { wchar_t path[MAX_PATH]; GpImage* img; UINT w, h; unsigned gen;
                  void* px; } ImgEnt;
@@ -184,6 +223,29 @@ static GpImage* LoadSvgBitmap(const wchar_t* full, UINT* ow, UINT* oh, void** px
     *oh = lh;
     return bmp;
 }
+static BOOL SniffSvg(const wchar_t* full) {
+    HANDLE f = CreateFileW(full, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, 0, NULL);
+    if (f == INVALID_HANDLE_VALUE) return FALSE;
+    char buf[1024];
+    DWORD got = 0;
+    BOOL ok = ReadFile(f, buf, sizeof(buf) - 1, &got, NULL);
+    CloseHandle(f);
+    if (!ok || got < 5) return FALSE;
+    buf[got] = 0;
+    int i = 0;
+    while (i < (int)got && (buf[i] == ' ' || buf[i] == '\t' || buf[i] == '\r' ||
+                            buf[i] == '\n' || (unsigned char)buf[i] >= 0xEF))
+        i++;
+    if (buf[i] != '<') return FALSE;
+    for (int j = i; j + 4 <= (int)got; j++)
+        if (buf[j] == '<' && (buf[j+1] == 's' || buf[j+1] == 'S') &&
+            (buf[j+2] == 'v' || buf[j+2] == 'V') &&
+            (buf[j+3] == 'g' || buf[j+3] == 'G') &&
+            (buf[j+4] == ' ' || buf[j+4] == '>' || buf[j+4] == '\t' ||
+             buf[j+4] == '\r' || buf[j+4] == '\n'))
+            return TRUE;
+    return FALSE;
+}
 static ImgEnt* ImgGet(const wchar_t* full) {
     if (!s_gdipOk || !full || !full[0]) return NULL;
     ImgEnt* hit = ImgFind(full);
@@ -192,7 +254,7 @@ static ImgEnt* ImgGet(const wchar_t* full) {
     UINT w = 0, h = 0;
     void* svgPx = NULL;
     size_t fl = wcslen(full);
-    BOOL isSvg = (fl > 4 && _wcsicmp(full + fl - 4, L".svg") == 0);
+    BOOL isSvg = (fl > 4 && _wcsicmp(full + fl - 4, L".svg") == 0) || SniffSvg(full);
     if (isSvg)
         im = LoadSvgBitmap(full, &w, &h, &svgPx);
     else {
@@ -360,9 +422,13 @@ typedef struct {
     int olStart[64]; char olDelim[64]; int olNum[64]; BOOL inOl[64];
     MdBlock* table;
     int cellCount;
+    MdBlock* toc[8]; int nToc;
+    int* shrinkAt; int nShrink;
+    int imgRunMark;
 } MdParseCtx;
 static MdParseCtx* P;
 static const wchar_t* CurLinkHref(void);
+static BOOL IsTocText(const MdBlock* b);
 static void AddRun(const wchar_t* s, int len, unsigned style) {
     if (!P->textBlk) {
         MdBlock* top = P->stack[P->depth];
@@ -413,7 +479,8 @@ static void AttrToWide(MD_ATTRIBUTE a, wchar_t* out, int cch) {
     if (n < 0) n = 0;
     out[n] = L'\0';
 }
-enum { TAG_A = 1, TAG_B, TAG_I, TAG_DEL, TAG_CODE, TAGS_IMG = 101, TAGS_BR = 102 };
+enum { TAG_A = 1, TAG_B, TAG_I, TAG_DEL, TAG_CODE, TAG_MARK, TAG_SUP, TAG_SUB,
+       TAGS_IMG = 101, TAGS_BR = 102 };
 static void HtmlPushTag(int id, unsigned bits, const wchar_t* href) {
     if (P->hDepth >= 8) return;
     P->hstk[P->hDepth].tag = id;
@@ -572,6 +639,9 @@ static int TagNameToId(const char* name) {
     if (!strcmp(name, "i") || !strcmp(name, "em")) return TAG_I;
     if (!strcmp(name, "del") || !strcmp(name, "s")) return TAG_DEL;
     if (!strcmp(name, "code")) return TAG_CODE;
+    if (!strcmp(name, "mark")) return TAG_MARK;
+    if (!strcmp(name, "sup")) return TAG_SUP;
+    if (!strcmp(name, "sub")) return TAG_SUB;
     if (!strcmp(name, "img")) return TAGS_IMG;
     if (!strcmp(name, "br")) return TAGS_BR;
     return 0;
@@ -697,6 +767,18 @@ static void HtmlTextToRuns(const char* s, int len, BOOL blockMode) {
                         if (t.closing) HtmlPopTag(TAG_CODE);
                         else HtmlPushTag(TAG_CODE, STY_CODE, NULL);
                         break;
+                    case TAG_MARK:
+                        if (t.closing) HtmlPopTag(TAG_MARK);
+                        else HtmlPushTag(TAG_MARK, STY_MARK, NULL);
+                        break;
+                    case TAG_SUP:
+                        if (t.closing) HtmlPopTag(TAG_SUP);
+                        else HtmlPushTag(TAG_SUP, STY_SUP, NULL);
+                        break;
+                    case TAG_SUB:
+                        if (t.closing) HtmlPopTag(TAG_SUB);
+                        else HtmlPushTag(TAG_SUB, STY_SUB, NULL);
+                        break;
                     case TAGS_BR:
                         if (!t.closing) AddRun(L"", 0, STY_BR | P->style);
                         break;
@@ -746,8 +828,20 @@ static BOOL BufHasImgOrLink(const char* s, int len) {
     }
     return FALSE;
 }
+static int TaskSrcOffset(int off) {
+    int lo = 0, hi = P->nShrink;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (P->shrinkAt[mid] < off) lo = mid + 1;
+        else hi = mid;
+    }
+    return off + lo;
+}
 static int MdEnterBlock(MD_BLOCKTYPE type, void* detail, void* ud) {
     (void)ud;
+    if (type != MD_BLOCK_H && type != MD_BLOCK_P &&
+        type != MD_BLOCK_TH && type != MD_BLOCK_TD)
+        P->textBlk = NULL;
     switch (type) {
         case MD_BLOCK_DOC: break;
         case MD_BLOCK_QUOTE: {
@@ -806,6 +900,7 @@ static int MdEnterBlock(MD_BLOCKTYPE type, void* detail, void* ud) {
             const MD_BLOCK_LI_DETAIL* d = (const MD_BLOCK_LI_DETAIL*)detail;
             li->isTask = d->is_task;
             li->taskMark = (wchar_t)d->task_mark;
+            li->taskOff = d->is_task ? TaskSrcOffset((int)d->task_mark_offset) : -1;
             if (P->inOl[P->depth]) {
                 P->olNum[P->depth]++;
                 li->itemNum = P->olStart[P->depth] + P->olNum[P->depth] - 1;
@@ -819,6 +914,7 @@ static int MdEnterBlock(MD_BLOCKTYPE type, void* detail, void* ud) {
         case MD_BLOCK_H: {
             MdBlock* h = BlkNew(MDB_H);
             h->level = (int)((const MD_BLOCK_H_DETAIL*)detail)->level;
+            h->anchorY = -1;
             P->textBlk = h;
             break;
         }
@@ -893,7 +989,15 @@ static int MdLeaveBlock(MD_BLOCKTYPE type, void* detail, void* ud) {
             if (type == MD_BLOCK_TABLE) P->table = NULL;
             break;
         case MD_BLOCK_H: case MD_BLOCK_P:
-            if (P->textBlk) BlkAppend(P->stack[P->depth], P->textBlk);
+            if (P->textBlk) {
+                if (type == MD_BLOCK_P && P->textBlk->type == MDB_P &&
+                    IsTocText(P->textBlk)) {
+                    P->textBlk->type = MDB_TOC;
+                    if (P->nToc < (int)(sizeof(P->toc) / sizeof(P->toc[0])))
+                        P->toc[P->nToc++] = P->textBlk;
+                }
+                BlkAppend(P->stack[P->depth], P->textBlk);
+            }
             P->textBlk = NULL;
             ResetInlineHtml();
             break;
@@ -982,6 +1086,9 @@ static int MdEnterSpan(MD_SPANTYPE type, void* detail, void* ud) {
         case MD_SPAN_STRONG: P->style |= STY_BOLD; break;
         case MD_SPAN_EM:     P->style |= STY_EM; break;
         case MD_SPAN_DEL:    P->style |= STY_STRIKE; break;
+        case MD_SPAN_MARK:   P->style |= STY_MARK; break;
+        case MD_SPAN_SUPERSCRIPT: P->style |= STY_SUP; break;
+        case MD_SPAN_SUBSCRIPT:   P->style |= STY_SUB; break;
         case MD_SPAN_CODE:   P->style |= STY_CODE; break;
         case MD_SPAN_A: {
             const MD_SPAN_A_DETAIL* d = (const MD_SPAN_A_DETAIL*)detail;
@@ -997,6 +1104,7 @@ static int MdEnterSpan(MD_SPANTYPE type, void* detail, void* ud) {
             AttrToWide(d->src, tmp, 2048);
             free(P->imgSrc);
             P->imgSrc = _wcsdup(tmp);
+            P->imgRunMark = P->textBlk ? P->textBlk->nRuns : -1;
             break;
         }
         case MD_SPAN_FOOTNOTE_REF: {
@@ -1032,11 +1140,16 @@ static int MdLeaveSpan(MD_SPANTYPE type, void* detail, void* ud) {
         case MD_SPAN_STRONG: P->style &= ~STY_BOLD; break;
         case MD_SPAN_EM:     P->style &= ~STY_EM; break;
         case MD_SPAN_DEL:    P->style &= ~STY_STRIKE; break;
+        case MD_SPAN_MARK:   P->style &= ~STY_MARK; break;
+        case MD_SPAN_SUPERSCRIPT: P->style &= ~STY_SUP; break;
+        case MD_SPAN_SUBSCRIPT:   P->style &= ~STY_SUB; break;
         case MD_SPAN_CODE:   P->style &= ~STY_CODE; break;
         case MD_SPAN_A:
             HtmlPopTag(TAG_A);
             break;
         case MD_SPAN_IMG:
+            if (!P->textBlk || P->textBlk->nRuns == P->imgRunMark)
+                AddRun(L"", 0, P->style);
             P->style &= ~STY_IMG;
             free(P->imgSrc);
             P->imgSrc = NULL;
@@ -1054,9 +1167,10 @@ static struct { HFONT f; short* w; } s_cw[CW_MAXFONTS];
 static int s_nCw = 0;
 static HFONT s_swF[8];
 static int s_swV[8];
-static HFONT s_tmF[16];
-static TEXTMETRICW s_tmV[16];
-static BOOL s_tmOk[16];
+#define TM_CACHE 24
+static HFONT s_tmF[TM_CACHE];
+static TEXTMETRICW s_tmV[TM_CACHE];
+static BOOL s_tmOk[TM_CACHE];
 static void CwInvalidate(void) {
     for (int i = 0; i < s_nCw; i++) free(s_cw[i].w);
     s_nCw = 0;
@@ -1088,13 +1202,13 @@ static int SpaceWFor(HDC hdc, HFONT f) {
     return sz.cx;
 }
 static BOOL TmFor(HDC hdc, HFONT f, TEXTMETRICW* tm) {
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < TM_CACHE; i++) {
         if (s_tmOk[i] && s_tmF[i] == f) {
             *tm = s_tmV[i];
             return TRUE;
         }
     }
-    for (int i = 0; i < 16; i++) {
+    for (int i = 0; i < TM_CACHE; i++) {
         if (!s_tmOk[i]) {
             GetTextMetricsW(hdc, tm);
             s_tmF[i] = f;
@@ -1105,13 +1219,52 @@ static BOOL TmFor(HDC hdc, HFONT f, TEXTMETRICW* tm) {
     }
     return FALSE;
 }
+static wchar_t* EmojiExpand(const wchar_t* w) {
+    if (!wcschr(w, L':')) return NULL;
+    int L = (int)wcslen(w);
+    wchar_t* out = (wchar_t*)malloc(((size_t)L * 9 + 1) * sizeof(wchar_t));
+    if (!out) return NULL;
+    int n = 0;
+    for (int i = 0; i < L; ) {
+        if (w[i] == L':') {
+            int j = i + 1;
+            while (j < L && j - i <= 41) {
+                wchar_t c = w[j];
+                if (!((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') ||
+                      c == L'_' || c == L'+' || c == L'-'))
+                    break;
+                j++;
+            }
+            if (j > i + 1 && j < L && w[j] == L':') {
+                char name[41];
+                for (int k = 0; k < j - i - 1; k++) name[k] = (char)w[i + 1 + k];
+                const wchar_t* e = MdEmoji_Lookup(name, j - i - 1);
+                if (e) {
+                    int el = (int)wcslen(e);
+                    memcpy(out + n, e, (size_t)el * sizeof(wchar_t));
+                    n += el;
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        out[n++] = w[i++];
+    }
+    out[n] = 0;
+    return out;
+}
 static int MdText(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE len, void* ud) {
     (void)ud;
     switch (type) {
         case MD_TEXT_NORMAL:
         case MD_TEXT_ENTITY: {
             wchar_t* w = Utf8ToW(text, (int)len);
-            if (w) { AddRun(w, (int)wcslen(w), P->style); free(w); }
+            if (w) {
+                wchar_t* ex = EmojiExpand(w);
+                if (ex) { free(w); w = ex; }
+                AddRun(w, (int)wcslen(w), P->style);
+                free(w);
+            }
             break;
         }
         case MD_TEXT_CODE:
@@ -1147,10 +1300,88 @@ static int MdText(MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE len, void* ud) 
     }
     return 0;
 }
+static BOOL IsTocText(const MdBlock* b) {
+    wchar_t buf[16];
+    int n = 0;
+    for (int i = 0; i < b->nRuns; i++) {
+        const MdRun* r = &b->runs[i];
+        if (!r->text) continue;
+        if (r->style & (STY_CODE | STY_LINK | STY_IMG | STY_MATH)) return FALSE;
+        for (const wchar_t* p = r->text; *p; p++) {
+            if (n >= 15) return FALSE;
+            buf[n++] = *p;
+        }
+    }
+    buf[n] = 0;
+    int a = 0;
+    while (a < n && (buf[a] == L' ' || buf[a] == L'\t')) a++;
+    while (n > a && (buf[n-1] == L' ' || buf[n-1] == L'\t')) n--;
+    return n - a == 5 && _wcsnicmp(buf + a, L"[toc]", 5) == 0;
+}
+static wchar_t* HeadPlainText(const MdBlock* h) {
+    int cap = 64, len = 0;
+    wchar_t* s = (wchar_t*)malloc((size_t)cap * sizeof(wchar_t));
+    if (!s) return NULL;
+    for (int i = 0; i < h->nRuns; i++) {
+        const MdRun* r = &h->runs[i];
+        const wchar_t* add = NULL;
+        int al = 0;
+        if (r->style & STY_BR) {
+            add = L" ";
+            al = 1;
+        } else if (r->text) {
+            add = r->text;
+            al = (int)wcslen(r->text);
+        }
+        if (!al) continue;
+        while (len + al + 1 > cap) {
+            int nc = cap * 2;
+            wchar_t* ns = (wchar_t*)realloc(s, (size_t)nc * sizeof(wchar_t));
+            if (!ns) { free(s); return NULL; }
+            s = ns; cap = nc;
+        }
+        memcpy(s + len, add, (size_t)al * sizeof(wchar_t));
+        len += al;
+    }
+    s[len] = 0;
+    return s;
+}
+static void HeadNumber(MdBlock* b, MdBlock* toc, int* n) {
+    if (b == toc) return;
+    if (b->type == MDB_H) { b->anchor = ++*n; return; }
+    for (int i = 0; i < b->nChildren; i++) HeadNumber(b->children[i], toc, n);
+}
+static void TocEntries(MdBlock* b, MdBlock* toc) {
+    if (b == toc) return;
+    if (b->type == MDB_H) {
+        if (b->anchor) {
+            MdBlock* e = BlkNew(MDB_P);
+            MdRun* runs = e ? (MdRun*)calloc(1, sizeof(MdRun)) : NULL;
+            if (!runs) { BlkFree(e); return; }
+            wchar_t href[24];
+            e->level = b->level;
+            runs[0].style = STY_LINK | STY_TOC;
+            runs[0].text = HeadPlainText(b);
+            WFmt(href, L"#.%d", b->anchor);
+            runs[0].href = _wcsdup(href);
+            e->runs = runs;
+            e->nRuns = e->capRuns = 1;
+            BlkAppend(toc, e);
+        }
+        return;
+    }
+    for (int i = 0; i < b->nChildren; i++) TocEntries(b->children[i], toc);
+}
+static void TocBuild(MdBlock* root, MdBlock* toc) {
+    int n = 0;
+    HeadNumber(root, toc, &n);
+    if (n) TocEntries(root, toc);
+}
 static MD_PARSER g_mdParser = {
     0,
     MD_FLAG_PERMISSIVEAUTOLINKS | MD_FLAG_TABLES | MD_FLAG_STRIKETHROUGH |
-    MD_FLAG_TASKLISTS | MD_FLAG_LATEXMATHSPANS | MD_FLAG_FOOTNOTES,
+    MD_FLAG_TASKLISTS | MD_FLAG_LATEXMATHSPANS | MD_FLAG_FOOTNOTES |
+    MD_FLAG_HIGHLIGHT | MD_FLAG_SUPERSCRIPTS | MD_FLAG_SUBSCRIPTS,
     MdEnterBlock, MdLeaveBlock,
     MdEnterSpan, MdLeaveSpan,
     MdText,
@@ -1163,15 +1394,19 @@ static MdBlock* MdParseDoc(const char* utf8, DWORD len) {
     ZeroMemory(&ctx, sizeof(ctx));
     ctx.stack[0] = root;
     P = &ctx;
-    MdNormalizeMathDelims((char*)utf8, &len);
+    ctx.shrinkAt = NULL;
+    ctx.nShrink = MdNormalizeMathDelims((char*)utf8, &len, &ctx.shrinkAt);
     md_parse(utf8, (MD_SIZE)len, &g_mdParser, &ctx);
     ResetInlineHtml();
     free(ctx.mathBuf);
     free(ctx.codeBuf);
+    for (int i = 0; i < ctx.nToc; i++) TocBuild(root, ctx.toc[i]);
+    free(ctx.shrinkAt);
     return root;
 }
 static struct {
     DwtFmt *body, *bold, *emph, *boldemph, *h[6], *mono, *sm;
+    DwtFmt *scr, *scrBold, *scrEmph, *scrBoldemph;
     int bodyH, bodyAsc;
     BOOL ok;
 } F;
@@ -1193,6 +1428,8 @@ static void FontsFree(void) {
     DeleteObject(V.fonts.emph); DeleteObject(V.fonts.boldemph);
     for (int i = 0; i < 6; i++) DeleteObject(V.fonts.h[i]);
     DeleteObject(V.fonts.mono); DeleteObject(V.fonts.sm);
+    DeleteObject(V.fonts.scr); DeleteObject(V.fonts.scrBold);
+    DeleteObject(V.fonts.scrEmph); DeleteObject(V.fonts.scrBoldemph);
     DeleteObject(V.fonts.mathIt); DeleteObject(V.fonts.mathUp);
     DeleteObject(V.fonts.mathItS); DeleteObject(V.fonts.mathUpS);
     DeleteObject(V.fonts.mathItSS); DeleteObject(V.fonts.mathUpSS);
@@ -1211,6 +1448,12 @@ static void FontsEnsure(HDC hdc) {
         f->h[i] = MkFont((int)(b * kHead[i] + 0.5), FW_BOLD, FALSE, L"Consolas");
     f->mono  = MkFont(b, FW_NORMAL, FALSE, L"Consolas");
     f->sm = MkFont(b - 2 > 8 ? b - 2 : 8, FW_NORMAL, FALSE, L"Consolas");
+    int bscr = (int)(b * 0.72 + 0.5);
+    if (bscr < 8) bscr = 8;
+    f->scr       = MkFont(bscr, FW_NORMAL, FALSE, L"Consolas");
+    f->scrBold   = MkFont(bscr, FW_BOLD,   FALSE, L"Consolas");
+    f->scrEmph   = MkFont(bscr, FW_NORMAL, TRUE,  L"Consolas");
+    f->scrBoldemph = MkFont(bscr, FW_BOLD, TRUE,  L"Consolas");
     f->mathIt   = MkFont(b,        FW_NORMAL, TRUE,  L"Cambria Math");
     f->mathUp   = MkFont(b,        FW_NORMAL, FALSE, L"Cambria Math");
     f->mathItS  = MkFont((int)(b * 0.72 + 0.5), FW_NORMAL, TRUE,  L"Cambria Math");
@@ -1233,10 +1476,16 @@ static void FontsEnsure(HDC hdc) {
             { f->boldemph, b,           FW_BOLD,   TRUE,  L"Consolas" },
             { f->mono,     b,           FW_NORMAL, FALSE, L"Consolas" },
             { f->sm,       b - 2 > 8 ? b - 2 : 8, FW_NORMAL, FALSE, L"Consolas" },
+            { f->scr,       bscr, FW_NORMAL, FALSE, L"Consolas" },
+            { f->scrBold,   bscr, FW_BOLD,   FALSE, L"Consolas" },
+            { f->scrEmph,   bscr, FW_NORMAL, TRUE,  L"Consolas" },
+            { f->scrBoldemph, bscr, FW_BOLD, TRUE, L"Consolas" },
         };
         F.ok = TRUE;
-        DwtFmt** dst[] = { &F.body, &F.bold, &F.emph, &F.boldemph, &F.mono, &F.sm };
-        for (int i = 0; i < 6; i++) {
+        DwtFmt** dst[] = { &F.body, &F.bold, &F.emph, &F.boldemph, &F.mono, &F.sm,
+                           &F.scr, &F.scrBold, &F.scrEmph, &F.scrBoldemph };
+        int nSpecs = (int)(sizeof(specs) / sizeof(specs[0]));
+        for (int i = 0; i < nSpecs; i++) {
             TEXTMETRICW tmf;
             HFONT o2 = (HFONT)SelectObject(hdc, specs[i].hf);
             GetTextMetricsW(hdc, &tmf);
@@ -1268,6 +1517,12 @@ static HFONT FontFor(unsigned style, int role) {
     if (style & STY_CODE) return f->mono;
     if (style & STY_IMG) return f->emph;
     BOOL b = (style & STY_BOLD) != 0, e = (style & STY_EM) != 0;
+    if ((style & (STY_SUP | STY_SUB)) && f->scr) {
+        if (b && e) return f->scrBoldemph;
+        if (b) return f->scrBold;
+        if (e) return f->scrEmph;
+        return f->scr;
+    }
     if (b && e) return f->boldemph;
     if (b) return f->bold;
     if (e) return f->emph;
@@ -1281,6 +1536,13 @@ static DwtFmt* FmtFor(unsigned style, int role) {
     if (style & STY_CODE) return F.mono;
     if (style & STY_IMG) return F.emph;
     BOOL b = (style & STY_BOLD) != 0, e = (style & STY_EM) != 0;
+    if (style & (STY_SUP | STY_SUB)) {
+        if (!F.scr) return NULL;
+        if (b && e) return F.scrBoldemph ? F.scrBoldemph : F.scr;
+        if (b) return F.scrBold ? F.scrBold : F.scr;
+        if (e) return F.scrEmph ? F.scrEmph : F.scr;
+        return F.scr;
+    }
     if (b && e) return F.boldemph;
     if (b) return F.bold;
     if (e) return F.emph;
@@ -1314,6 +1576,7 @@ static MdItem* ItemAlloc(void) {
     ZeroMemory(it, sizeof(*it));
     it->role = ROLE_BODY;
     it->blk = V.layIdx;
+    it->taskOff = -1;
     return it;
 }
 static void ItemPush(int type, RECT rc, int flag) {
@@ -1363,15 +1626,21 @@ static int WrapRuns(HDC hdc, MdRun* runs, int nRuns, int avail, int role,
     }
     MdLine* lines = NULL; int nL = 0, capL = 0;
     MdFrag* fr = NULL; int nF = 0, capF = 0;
-    int x = 0, lineH = 0, asc = 0;
+    int x = 0, lineH = 0, asc = 0, maxBot = 0;
     HFONT curFont = NULL;
     TEXTMETRICW curTm; ZeroMemory(&curTm, sizeof(curTm));
     int spaceW = 0;
+    TEXTMETRICW bodyTm;
+    ZeroMemory(&bodyTm, sizeof(bodyTm));
     {
         int spaceRole = role == ROLE_MONO || role == ROLE_SMALL ? role : ROLE_BODY;
         HFONT bf = FontFor(0, spaceRole);
         DwtFmt* bdf = FmtFor(0, spaceRole);
         spaceW = bdf ? Dwt_Width(bdf, L" ", 1) : SpaceWFor(hdc, bf);
+        HFONT bfr = FontFor(0, role);
+        HFONT ofr = (HFONT)SelectObject(hdc, bfr);
+        if (!TmFor(hdc, bfr, &bodyTm)) GetTextMetricsW(hdc, &bodyTm);
+        SelectObject(hdc, ofr);
     }
     for (int i = 0; i <= nT; i++) {
         BOOL flush = (i == nT);
@@ -1384,6 +1653,7 @@ static int WrapRuns(HDC hdc, MdRun* runs, int nRuns, int avail, int role,
                     MD_GROW(fr, nF, capF, MdFrag);
                     fr[nF].run = tk->run; fr[nF].s = tk->s; fr[nF].len = tk->len;
                     fr[nF].x = x; fr[nF].w = 0;
+                    fr[nF].dy = 0; fr[nF].asc = 0; fr[nF].h = 0;
                     nF++;
                     x += spaceW;
                 }
@@ -1403,6 +1673,7 @@ static int WrapRuns(HDC hdc, MdRun* runs, int nRuns, int avail, int role,
                     MD_GROW(fr, nF, capF, MdFrag);
                     fr[nF].run = mr2; fr[nF].s = mr2->text; fr[nF].len = 0;
                     fr[nF].x = x; fr[nF].w = mw;
+                    fr[nF].dy = 0; fr[nF].asc = 0; fr[nF].h = 0;
                     nF++;
                     x += mw;
                     continue;
@@ -1438,11 +1709,21 @@ static int WrapRuns(HDC hdc, MdRun* runs, int nRuns, int avail, int role,
                 }
                 if (nF > 0 && x + tw > avail) { flush = TRUE; overflow = TRUE; }
                 else {
+                    int fdy = 0;
+                    if (role == ROLE_BODY && (tk->run->style & (STY_SUP | STY_SUB)))
+                        fdy = (tk->run->style & STY_SUP)
+                            ? -MulDiv(bodyTm.tmAscent, 42, 100)
+                            : MulDiv(bodyTm.tmAscent, 30, 100);
                     if (curTm.tmHeight > lineH) lineH = curTm.tmHeight;
                     if (curTm.tmAscent > asc) asc = curTm.tmAscent;
+                    if (fdy) {
+                        if (curTm.tmAscent - fdy > asc) asc = curTm.tmAscent - fdy;
+                        if (fdy + curTm.tmDescent > maxBot) maxBot = fdy + curTm.tmDescent;
+                    }
                     MD_GROW(fr, nF, capF, MdFrag);
                     fr[nF].run = tk->run; fr[nF].s = tk->s; fr[nF].len = tk->len;
                     fr[nF].x = x; fr[nF].w = tw;
+                    fr[nF].dy = fdy; fr[nF].asc = curTm.tmAscent; fr[nF].h = curTm.tmHeight;
                     nF++;
                     x += tw;
                     continue;
@@ -1454,6 +1735,7 @@ static int WrapRuns(HDC hdc, MdRun* runs, int nRuns, int avail, int role,
                    (fr[nF-1].s[0] == L' ')) {
                 nF--;
             }
+            if (asc + maxBot > lineH) lineH = asc + maxBot;
             MD_GROW(lines, nL, capL, MdLine);
             MdLine* ln = &lines[nL++];
             ln->frags = fr; ln->nF = nF;
@@ -1462,7 +1744,7 @@ static int WrapRuns(HDC hdc, MdRun* runs, int nRuns, int avail, int role,
             ln->y = 0;
             fr = NULL; nF = 0; capF = 0;
         }
-        x = 0; lineH = 0; asc = 0;
+        x = 0; lineH = 0; asc = 0; maxBot = 0;
         if (overflow) i--;
     }
     free(toks);
@@ -1812,6 +2094,7 @@ static void LayoutList(HDC hdc, MdBlock* b, int x0, int avail, int* y, int qd) {
             mr->text = _wcsdup(mark);
             mr->style = 0; mr->href = NULL;
             it->ownRun = mr;
+            if (li->isTask && li->taskOff >= 0) it->taskOff = li->taskOff;
             MdLine* ln = (MdLine*)calloc(1, sizeof(MdLine));
             MdFrag* fr = (MdFrag*)calloc(1, sizeof(MdFrag));
             fr->run = mr; fr->s = mr->text; fr->len = (int)wcslen(mark);
@@ -1832,11 +2115,17 @@ static void LayoutList(HDC hdc, MdBlock* b, int x0, int avail, int* y, int qd) {
     }
     *y += UI_Scale(2);
 }
+static void AnchorDecode(const wchar_t* in, wchar_t* out, int cap);
 static BOOL ResolveLocalHref(const wchar_t* href, wchar_t* full, int cch) {
     full[0] = L'\0';
     if (!href || !*href || href[0] == L'#') return FALSE;
     if (_wcsnicmp(href, L"http://", 7) == 0 || _wcsnicmp(href, L"https://", 8) == 0 ||
         _wcsnicmp(href, L"mailto:", 7) == 0) return FALSE;
+    wchar_t dec[MAX_PATH];
+    if (wcschr(href, L'%')) {
+        AnchorDecode(href, dec, MAX_PATH);
+        href = dec;
+    }
     if (PathIsRelativeW(href) && V.baseDir[0])
         PathCombineW(full, V.baseDir, href);
     else
@@ -2085,6 +2374,7 @@ static void LayoutBlock(HDC hdc, MdBlock* b, int x0, int avail, int* y, int quot
             static const int before[6] = { 22, 18, 15, 13, 12, 12 };
             static const int after[6]  = { 10, 9, 7, 6, 6, 6 };
             *y += UI_Scale(before[lvl - 1]);
+            b->anchorY = *y;
             LayoutText(hdc, b, x0, avail, y, ROLE_H1 + lvl - 1, 0);
             if (lvl <= 2) {
                 RECT hr = { x0, *y + UI_Scale(4), x0 + avail, *y + UI_Scale(5) };
@@ -2096,6 +2386,14 @@ static void LayoutBlock(HDC hdc, MdBlock* b, int x0, int avail, int* y, int quot
         }
         case MDB_CODE: case MDB_HTML:
             LayoutCodeBlock(hdc, b, x0, avail, y);
+            break;
+        case MDB_TOC:
+            for (int i = 0; i < b->nChildren; i++) {
+                MdBlock* e = b->children[i];
+                int ind = e->level > 1 ? (e->level - 1) * UI_Scale(20) : 0;
+                LayoutText(hdc, e, x0 + ind, avail - ind, y, ROLE_BODY, 0);
+            }
+            *y += UI_Scale(6);
             break;
         case MDB_HR: {
             *y += UI_Scale(10);
@@ -2196,6 +2494,7 @@ void MdTheme_Build(MdTheme* th) {
         th->fgMuted   = RGB(139,148,158);
         th->head      = RGB(230,237,243);
         th->link      = RGB(88,166,255);
+        th->markBg    = RGB(122,98,22);
         th->quoteBar  = RGB(77,87,98);
         th->codeBg    = RGB(40,42,46);
         th->codeBorder= RGB(60,63,68);
@@ -2225,6 +2524,7 @@ void MdTheme_Build(MdTheme* th) {
         th->fgMuted   = RGB(110,119,129);
         th->head      = RGB(31,35,40);
         th->link      = RGB(9,105,218);
+        th->markBg    = RGB(255,232,120);
         th->quoteBar  = RGB(208,215,222);
         th->codeBg    = RGB(246,248,250);
         th->codeBorder= RGB(208,215,222);
@@ -2264,6 +2564,7 @@ static void PaintContent(HDC hdc, const MdTheme* th, BOOL drawSel) {
     HBRUSH quoteBr = CreateSolidBrush(th->quoteBar);
     HBRUSH hruleBr = CreateSolidBrush(th->hrule);
     HBRUSH canvasBr = CreateSolidBrush(th->selBg);
+    HBRUSH markBr = CreateSolidBrush(th->markBg);
     HBRUSH selBr = NULL;
     if (drawSel)
         selBr = CreateSolidBrush(g_dark ? RGB(64,96,160) : RGB(0,120,215));
@@ -2421,6 +2722,16 @@ static void PaintContent(HDC hdc, const MdTheme* th, BOOL drawSel) {
                         } else {
                             tcol = th->fg;
                         }
+                        int fy = baseY + fr->dy;
+                        if (run->style & STY_MARK) {
+                            int ma = fr->dy ? fr->asc : ln->asc;
+                            int mh = fr->dy ? fr->h : ln->h;
+                            int mw = fr->w;
+                            if (mw == 0 && k + 1 < ln->nF)
+                                mw = ln->frags[k+1].x - fr->x;
+                            RECT mb = { fx - 2, fy - ma, fx + mw + 2, fy - ma + mh };
+                            FillRect(hdc, &mb, markBr);
+                        }
                         int sa = 0, sb = 0;
                         int za = 0, zb = 0;
                         if (selBr) {
@@ -2436,8 +2747,9 @@ static void PaintContent(HDC hdc, const MdTheme* th, BOOL drawSel) {
                                     GetTextExtentPoint32W(hdc, fr->s, sb, &sz);
                                     zb = sz.cx;
                                 }
-                                RECT sr = { fx + za, baseY - ln->asc,
-                                            fx + zb, baseY - ln->asc + ln->h };
+                                int ba = fr->dy ? fr->asc : ln->asc;
+                                int bh = fr->dy ? fr->h : ln->h;
+                                RECT sr = { fx + za, fy - ba, fx + zb, fy - ba + bh };
                                 FillRect(hdc, &sr, selBr);
                             } else {
                                 sa = sb = 0;
@@ -2446,43 +2758,43 @@ static void PaintContent(HDC hdc, const MdTheme* th, BOOL drawSel) {
                         if (df) {
                             if (sb > sa) {
                                 if (sa > 0)
-                                    Dwt_Text(df, fx, baseY, fr->s, sa, za, tcol);
-                                Dwt_Text(df, fx + za, baseY, fr->s + sa,
+                                    Dwt_Text(df, fx, fy, fr->s, sa, za, tcol);
+                                Dwt_Text(df, fx + za, fy, fr->s + sa,
                                          sb - sa, zb - za, RGB(255,255,255));
                                 if (sb < fr->len)
-                                    Dwt_Text(df, fx + zb, baseY, fr->s + sb,
+                                    Dwt_Text(df, fx + zb, fy, fr->s + sb,
                                              fr->len - sb, fr->w - zb, tcol);
                             } else {
-                                Dwt_Text(df, fx, baseY, fr->s, fr->len, fr->w, tcol);
+                                Dwt_Text(df, fx, fy, fr->s, fr->len, fr->w, tcol);
                             }
                         } else {
                             HFONT of = (HFONT)SelectObject(hdc, f);
                             SetTextColor(hdc, tcol);
                             SetTextAlign(hdc, TA_LEFT | TA_BASELINE);
                             if (sb > sa) {
-                                if (sa > 0) TextOutW(hdc, fx, baseY, fr->s, sa);
+                                if (sa > 0) TextOutW(hdc, fx, fy, fr->s, sa);
                                 SetTextColor(hdc, RGB(255,255,255));
-                                TextOutW(hdc, fx + za, baseY, fr->s + sa, sb - sa);
+                                TextOutW(hdc, fx + za, fy, fr->s + sa, sb - sa);
                                 if (sb < fr->len)
-                                    TextOutW(hdc, fx + zb, baseY, fr->s + sb,
+                                    TextOutW(hdc, fx + zb, fy, fr->s + sb,
                                              fr->len - sb);
                             } else {
-                                TextOutW(hdc, fx, baseY, fr->s, fr->len);
+                                TextOutW(hdc, fx, fy, fr->s, fr->len);
                             }
                             SelectObject(hdc, of);
                         }
                         if (run->style & STY_LINK) {
                             if (df) {
-                                Dwt_Line(fx, baseY + 1, fr->w, th->link);
+                                Dwt_Line(fx, fy + 1, fr->w, th->link);
                             } else {
                                 HPEN op = (HPEN)SelectObject(hdc, ulPen);
-                                MoveToEx(hdc, fx, baseY + 1, NULL);
-                                LineTo(hdc, fx + fr->w, baseY + 1);
+                                MoveToEx(hdc, fx, fy + 1, NULL);
+                                LineTo(hdc, fx + fr->w, fy + 1);
                                 SelectObject(hdc, op);
                             }
                         }
                         if (run->style & STY_STRIKE) {
-                            int midy = baseY - ln->asc / 2;
+                            int midy = fy - (fr->dy ? fr->asc : ln->asc) / 2;
                             if (df) {
                                 Dwt_Line(fx, midy, fr->w, th->fgMuted);
                             } else {
@@ -2506,6 +2818,7 @@ static void PaintContent(HDC hdc, const MdTheme* th, BOOL drawSel) {
     DeleteObject(quoteBr);
     DeleteObject(hruleBr);
     DeleteObject(canvasBr);
+    DeleteObject(markBr);
     if (selBr) DeleteObject(selBr);
 }
 static void PaintScrollbar(HDC hdc, const MdTheme* th) {
@@ -2676,9 +2989,90 @@ static const wchar_t* HitLink(int px, int py) {
     }
     return NULL;
 }
+static int HexVal(wchar_t c) {
+    if (c >= L'0' && c <= L'9') return c - L'0';
+    if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+    if (c >= L'A' && c <= L'F') return c - L'A' + 10;
+    return -1;
+}
+static void AnchorDecode(const wchar_t* in, wchar_t* out, int cap) {
+    int n = 0;
+    for (int i = 0; in[i] && n + 8 < cap; ) {
+        if (in[i] == L'%') {
+            char bytes[8];
+            int nb = 0, j = i;
+            while (in[j] == L'%' && nb + 2 < (int)sizeof(bytes)) {
+                int hv = HexVal(in[j+1]), lv = HexVal(in[j+2]);
+                if (hv < 0 || lv < 0) break;
+                bytes[nb++] = (char)((hv << 4) | lv);
+                j += 3;
+            }
+            if (nb) {
+                n += MultiByteToWideChar(CP_UTF8, 0, bytes, nb, out + n, 8);
+                i = j;
+                continue;
+            }
+        }
+        out[n++] = in[i++];
+    }
+    out[n] = 0;
+}
+static void SlugBuild(const wchar_t* s, wchar_t* out, int cap) {
+    int n = 0;
+    for (int i = 0; s[i] && n + 2 < cap; i++) {
+        wchar_t c = s[i];
+        if (c == L' ' || c == L'\t') {
+            if (n > 0 && out[n-1] != L'-') out[n++] = L'-';
+            continue;
+        }
+        if (c == L'_' || c == L'-' || iswalnum(c)) out[n++] = (wchar_t)towlower(c);
+    }
+    out[n] = 0;
+}
+static MdBlock* HeadFind(MdBlock* b, int anchor, const wchar_t* slug) {
+    if (b->type == MDB_H) {
+        if (anchor) return b->anchor == anchor ? b : NULL;
+        wchar_t* t = HeadPlainText(b);
+        if (!t) return NULL;
+        wchar_t hs[256];
+        SlugBuild(t, hs, 256);
+        free(t);
+        return hs[0] && wcscmp(hs, slug) == 0 ? b : NULL;
+    }
+    for (int i = 0; i < b->nChildren; i++) {
+        MdBlock* r = HeadFind(b->children[i], anchor, slug);
+        if (r) return r;
+    }
+    return NULL;
+}
+static void TocScroll(const wchar_t* anchor) {
+    if (!V.root || !anchor[0]) return;
+    int id = 0;
+    wchar_t slug[256] = L"";
+    if (anchor[0] == L'.' && iswdigit(anchor[1])) {
+        id = (int)wcstol(anchor + 1, NULL, 10);
+    } else {
+        wchar_t dec[256];
+        AnchorDecode(anchor, dec, 256);
+        SlugBuild(dec, slug, 256);
+        if (!slug[0]) return;
+    }
+    LayoutEnsure(0x7FFFFFFF);
+    MdBlock* h = HeadFind(V.root, id, slug);
+    if (!h || h->anchorY < 0) return;
+    V.scrollX = 0;
+    V.scrollY = h->anchorY - UI_Scale(16);
+    ClampScroll();
+    InvalidateRect(V.hwnd, NULL, FALSE);
+    if (g_mdSplit && !g_mdSyncLock) {
+        g_mdSyncLock = TRUE;
+        Editor_SyncScrollFromPreview(MdView_GetScrollFraction());
+        g_mdSyncLock = FALSE;
+    }
+}
 static void OpenLink(const wchar_t* href) {
     if (!href || !*href) return;
-    if (href[0] == L'#') return;
+    if (href[0] == L'#') { TocScroll(href + 1); return; }
     if (_wcsnicmp(href, L"http://", 7) == 0 || _wcsnicmp(href, L"https://", 8) == 0 ||
         _wcsnicmp(href, L"mailto:", 7) == 0) {
         ShellExecuteW(V.hwnd, L"open", href, NULL, NULL, SW_SHOWNORMAL);
@@ -2836,19 +3230,32 @@ static void MdInlineOpen(wchar_t** buf, int* len, int* cap, MdRun* run) {
     else if ((st & STY_LINK) && run->href && run->href[0])
         AppEnd(buf, len, cap, L"[", 1);
     if (st & STY_STRIKE) AppEnd(buf, len, cap, L"~~", 2);
+    if (st & STY_MARK)   AppEnd(buf, len, cap, L"==", 2);
     if (st & STY_BOLD)   AppEnd(buf, len, cap, L"**", 2);
     if (st & STY_EM)     AppEnd(buf, len, cap, L"*", 1);
+    if (st & STY_SUP)    AppEnd(buf, len, cap, L"^", 1);
+    if (st & STY_SUB)    AppEnd(buf, len, cap, L"~", 1);
     if (st & STY_CODE)   AppEnd(buf, len, cap, L"`", 1);
 }
 static void MdInlineClose(wchar_t** buf, int* len, int* cap, MdRun* run) {
     unsigned st = run->style;
     if (st & STY_CODE)   AppEnd(buf, len, cap, L"`", 1);
+    if (st & STY_SUB)    AppEnd(buf, len, cap, L"~", 1);
+    if (st & STY_SUP)    AppEnd(buf, len, cap, L"^", 1);
     if (st & STY_EM)     AppEnd(buf, len, cap, L"*", 1);
     if (st & STY_BOLD)   AppEnd(buf, len, cap, L"**", 2);
+    if (st & STY_MARK)   AppEnd(buf, len, cap, L"==", 2);
     if (st & STY_STRIKE) AppEnd(buf, len, cap, L"~~", 2);
     if (((st & STY_IMG) || (st & STY_LINK)) && run->href && run->href[0]) {
         AppEnd(buf, len, cap, L"](", 2);
-        AppEnd(buf, len, cap, run->href, (int)wcslen(run->href));
+        if ((st & STY_TOC) && run->text) {
+            wchar_t slug[256];
+            SlugBuild(run->text, slug, 256);
+            AppEnd(buf, len, cap, L"#", 1);
+            AppEnd(buf, len, cap, slug, (int)wcslen(slug));
+        } else {
+            AppEnd(buf, len, cap, run->href, (int)wcslen(run->href));
+        }
         AppEnd(buf, len, cap, L")", 1);
     }
 }
@@ -2990,9 +3397,10 @@ static void DoCutSelection(HWND hwnd) {
 }
 static void DoPasteIntoEditor(void) {
     if (g_curDoc < 0 || g_curDoc >= g_docCount) return;
-    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return;
     HWND hed = g_docs[g_curDoc].hwndEdit;
     if (!hed) return;
+    if (MdPaste_HandlePaste(hed)) return;
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return;
     SendMessage(hed, SCI_PASTE, 0, 0);
     MdView_RefreshIfActive(g_curDoc);
     if (g_mdSplit && IsWindowVisible(hed)) SetFocus(hed);
@@ -3014,8 +3422,8 @@ static void ShowContextMenu(HWND hwnd, LPARAM lp) {
     UINT on = MF_STRING, off = MF_STRING | MF_GRAYED;
     I18n_OwnerAppend(m, on, MDVC_COPY, T(STR_ITEM_COPY));
     I18n_OwnerAppend(m, SelHasText() ? on : off, MDVC_CUT, T(STR_ITEM_CUT));
-    I18n_OwnerAppend(m, IsClipboardFormatAvailable(CF_UNICODETEXT) ? on : off,
-                     MDVC_PASTE, T(STR_ITEM_PASTE));
+    I18n_OwnerAppend(m, (IsClipboardFormatAvailable(CF_UNICODETEXT) || MdPaste_CanPaste())
+                     ? on : off, MDVC_PASTE, T(STR_ITEM_PASTE));
     I18n_OwnerAppend(m, MF_OWNERDRAW, 0, NULL);
     I18n_OwnerAppend(m, on, MDVC_SELALL, T(STR_ITEM_SELECTALL));
     I18n_ApplyMenuTheme(m);
@@ -3102,6 +3510,17 @@ static int ClickToSourceLine(int blk, int itemIdx, int lineInItem) {
     if (total < 1 || clicked >= total) clicked = total - 1;
     if (clicked < 0) clicked = 0;
     return clicked * srcLines / total;
+}
+static int TaskItemAt(int px, int py) {
+    int padX = UI_Scale(4), padY = UI_Scale(2);
+    for (int i = 0; i < V.nItems; i++) {
+        MdItem* it = &V.items[i];
+        if (it->taskOff < 0) continue;
+        if (px < it->rc.left - padX || px > it->rc.right + padX ||
+            py < it->rc.top - padY || py > it->rc.bottom + padY) continue;
+        return i;
+    }
+    return -1;
 }
 static void ClickToEdit(int px, int py) {
     if (!g_mdLiveEdit) return;
@@ -3320,7 +3739,8 @@ static LRESULT CALLBACK MdViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 return 0;
             }
             const wchar_t* href = HitLink(px, py);
-            SetCursor(href ? V.hHand : LoadCursorW(NULL, IDC_ARROW));
+            SetCursor((href || TaskItemAt(px, py) >= 0) ? V.hHand
+                                                        : LoadCursorW(NULL, IDC_ARROW));
             return 0;
         }
         case WM_LBUTTONUP: {
@@ -3347,8 +3767,11 @@ static LRESULT CALLBACK MdViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (nodrag) OpenLink(V.pendLink);
                     free(V.pendLink);
                     V.pendLink = NULL;
-                } else if (nodrag && !MdEdit_Active()) {
-                    ClickToEdit(GET_X_LPARAM(lp), GET_Y_LPARAM(lp));
+                } else if (nodrag) {
+                    int cx = GET_X_LPARAM(lp), cy = GET_Y_LPARAM(lp);
+                    int ti = TaskItemAt(cx, cy);
+                    if (ti >= 0) MdEdit_ToggleTask(V.docIdx, V.items[ti].taskOff);
+                    else if (!MdEdit_Active()) ClickToEdit(cx, cy);
                 }
             }
             return 0;
@@ -3618,6 +4041,24 @@ void MdView_RefreshIfActive(int index) {
 }
 void MdView_Reset(void) {
     V.docIdx = -1;
+}
+void MdView_ShowSourcePos(int doc, int pos) {
+    if (!V.hwnd || !MdView_IsVisible() || doc != g_curDoc || V.docIdx != doc) return;
+    MdView_SoftRefresh();
+    DWORD len = 0;
+    char* u8 = Editor_GetTextUtf8(doc, &len);
+    if (!u8) return;
+    MdSrcBlock* bs = NULL;
+    int n = MdEditScanBlocks(u8, (int)len, &bs);
+    free(u8);
+    if (n != MdView_BlockCount() || n <= 0) { free(bs); return; }
+    int blk = n - 1;
+    for (int i = 0; i < n - 1; i++)
+        if (pos < bs[i].end) { blk = i; break; }
+    free(bs);
+    LayoutEnsure(0x7FFFFFFF);
+    int y0, y1;
+    if (BlockYRange(blk, &y0, &y1)) MdView_EnsureVisibleDocY(y0, y1);
 }
 BOOL MdView_PrintPages(HDC hdc, int pw, int ph) {
     if (!V.hwnd || pw <= 0 || ph <= 0) return FALSE;

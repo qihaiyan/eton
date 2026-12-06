@@ -289,7 +289,7 @@ extern "C" void Dwt_Flush(HDC hdc, const RECT* rc) {
             r.right = (FLOAT)(t->x + t->w + 64.0f);
             r.bottom = (FLOAT)(t->y - t->f->asc + t->f->lineH);
             s_rt->DrawTextW(t->s, (UINT32)t->len, t->f->fmt, r, s_brush,
-                            D2D1_DRAW_TEXT_OPTIONS_NONE,
+                            D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT,
                             DWRITE_MEASURING_MODE_NATURAL);
         }
         if (SUCCEEDED(s_rt->EndDraw(NULL, NULL))) {

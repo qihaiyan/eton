@@ -189,6 +189,8 @@ typedef enum {
     STR_YAML_TITLE,
     STR_YAML_EMPTY,
     STR_YAML_BIG,
+    STR_MD_IMGSAVEFAIL,
+    STR_UNTITLED_MD,
     STR_COUNT
 } StrId;
 void I18n_Init(void);

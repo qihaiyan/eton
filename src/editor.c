@@ -423,6 +423,17 @@ void Editor_MarkDirty(int index, BOOL dirty) {
     Editor_UpdateTitle(index);
     InvalidateRect(g_hwndTab, NULL, FALSE);
 }
+static LRESULT CALLBACK EditPasteSubclassProc(HWND h, UINT msg, WPARAM wp, LPARAM lp,
+                                             UINT_PTR id, DWORD_PTR ref) {
+    (void)id; (void)ref;
+    BOOL paste = (msg == WM_PASTE);
+    if (msg == WM_KEYDOWN) {
+        if (wp == 'V' || wp == 'v') paste = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        else if (wp == VK_INSERT) paste = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    }
+    if (paste && MdPaste_HandlePaste(h)) return 0;
+    return DefSubclassProc(h, msg, wp, lp);
+}
 int Editor_NewDoc(const wchar_t* path, const wchar_t* title, BOOL isNew) {
     if (g_docCount >= MAX_DOCS) return -1;
     int idx = g_docCount;
@@ -431,6 +442,7 @@ int Editor_NewDoc(const wchar_t* path, const wchar_t* title, BOOL isNew) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP,
         0, 0, 0, 0, g_hwndMain, NULL, g_hInst, NULL);
     if (!d->hwndEdit) { MessageBoxW(g_hwndMain, T(STR_MSG_SCINTILLA_FAIL), T(STR_ERROR), MB_ICONERROR); return -1; }
+    SetWindowSubclass(d->hwndEdit, EditPasteSubclassProc, 2, 0);
     SendMessage(d->hwndEdit, SCI_SETCODEPAGE, SC_CP_UTF8, 0);
     SendMessage(d->hwndEdit, SCI_SETTECHNOLOGY,
                 g_editorDWrite ? SC_TECHNOLOGY_DIRECTWRITE : SC_TECHNOLOGY_DEFAULT, 0);
@@ -887,7 +899,7 @@ BOOL Editor_SaveDocAs(int index) {
     Doc* d = &g_docs[index];
     wchar_t fname[MAX_PATH] = {0};
     if (!d->isNew) { wcscpy_s(fname, MAX_PATH, d->path); PathStripPathW(fname); }
-    else wcscpy_s(fname, MAX_PATH, T(STR_UNTITLED_TXT));
+    else wcscpy_s(fname, MAX_PATH, T(d->lang == LANG_MD ? STR_UNTITLED_MD : STR_UNTITLED_TXT));
     wchar_t filter[256];
     I18n_JoinFilter(filter, 256, STR_FILTER_TXT, STR_FILTER_TXTPAT,
                              STR_FILTER_ALL, STR_FILTER_ALLPAT);

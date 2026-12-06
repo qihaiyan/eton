@@ -2,6 +2,7 @@
 static const int ARROW_W_96 = 16;
 static const int MENU_W_96 = 34;
 static const int NEW_W_96 = 28;
+static const int GRIP_W_96 = 48;
 #define MTBH_SCROLL_STEP UI_Scale(80)
 #define TB_ZONE_MENU 0
 #define TB_ZONE_NEW  1
@@ -65,9 +66,11 @@ static void TabBar_Rects(HWND hwnd, RECT* out, int* n) {
     *n = count;
 }
 static int ArrowW(void) { return UI_Scale(ARROW_W_96); }
+static int GripW(void) { return UI_Scale(GRIP_W_96); }
 static RECT PlusRect(HWND hwnd) {
     RECT rc; GetClientRect(hwnd, &rc);
-    RECT r = { rc.right - NewW(), 0, rc.right, rc.bottom };
+    int right = rc.right - GripW();
+    RECT r = { right - NewW(), 0, right, rc.bottom };
     RECT rects[MAX_DOCS]; int n = 0;
     TabBar_Rects(hwnd, rects, &n);
     int totalW = n ? rects[n - 1].right : 0;
@@ -79,7 +82,8 @@ static RECT PlusRect(HWND hwnd) {
 }
 static int TabsVisibleW(HWND hwnd, BOOL ovf) {
     RECT rc; GetClientRect(hwnd, &rc);
-    return ovf ? (rc.right - NewW() - 2 * ArrowW()) : (rc.right - NewW());
+    int usable = rc.right - GripW();
+    return ovf ? (usable - NewW() - 2 * ArrowW()) : (usable - NewW());
 }
 static BOOL TabBar_Overflow(HWND hwnd, int totalW) {
     return totalW > TabsVisibleW(hwnd, FALSE);
@@ -103,10 +107,12 @@ static int TabBar_HitTest(HWND hwnd, int mx, int my, BOOL* closeHit, int* arrow,
     TabBar_Rects(hwnd, rects, &n);
     int totalW = n ? rects[n - 1].right : 0;
     BOOL ovf = TabBar_Overflow(hwnd, totalW);
-    if (ovf && mx >= TabsVisibleW(hwnd, TRUE)) {
-        if (arrow) *arrow = (mx >= TabsVisibleW(hwnd, TRUE) + ArrowW()) ? 1 : 0;
+    int vis = TabsVisibleW(hwnd, TRUE);
+    if (ovf && mx >= vis && mx < vis + 2 * ArrowW()) {
+        if (arrow) *arrow = (mx >= vis + ArrowW()) ? 1 : 0;
         return -1;
     }
+    if (ovf && mx >= vis) return -1;
     int sx = mx + s_scroll;
     for (int i = 0; i < n; i++) {
         if (sx >= rects[i].left && sx < rects[i].right) {
@@ -236,9 +242,10 @@ static LRESULT CALLBACK TabBarProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                     DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
                                     DEFAULT_QUALITY, FIXED_PITCH | FF_MODERN, L"Marlett");
             HFONT old = (HFONT)SelectObject(hdc, mar);
+            int ur = rc.right - GripW();
             for (int a = 0; a < 2; a++) {
-                RECT ab = {rc.right - NewW() - 2*aw + a*aw, 0,
-                           rc.right - NewW() - aw + a*aw, rc.bottom};
+                RECT ab = {ur - NewW() - 2*aw + a*aw, 0,
+                           ur - NewW() - aw + a*aw, rc.bottom};
                 BOOL on = (a == 0) ? (s_scroll > 0) : (s_scroll < totalW - visible);
                 HBRUSH abg = CreateSolidBrush(
                     a == s_hoverArrow ? (g_dark ? RGB(70,70,74) : RGB(200,200,205))

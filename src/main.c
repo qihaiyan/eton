@@ -387,7 +387,9 @@ static LRESULT OnCommand(HWND hwnd, WPARAM wp, LPARAM lp) {
         case IDM_REDO: if (edit) SendMessage(edit, SCI_REDO, 0, 0); break;
         case IDM_CUT: if (edit) SendMessage(edit, SCI_CUT, 0, 0); break;
         case IDM_COPY: if (edit) SendMessage(edit, SCI_COPY, 0, 0); break;
-        case IDM_PASTE: if (edit) SendMessage(edit, SCI_PASTE, 0, 0); break;
+        case IDM_PASTE:
+            if (edit && !MdPaste_HandlePaste(edit)) SendMessage(edit, SCI_PASTE, 0, 0);
+            break;
         case IDM_DELETE: if (edit) SendMessage(edit, SCI_CLEAR, 0, 0); break;
         case IDM_SELECTALL: if (edit) SendMessage(edit, SCI_SELECTALL, 0, 0); break;
         case IDM_FIND: Dlg_Find(hwnd, FALSE); break;
@@ -751,11 +753,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DROPFILES: {
             HDROP drop = (HDROP)wp;
             UINT count = DragQueryFileW(drop, 0xFFFFFFFF, NULL, 0);
+            HWND hed = Editor_ActiveEdit();
             for (UINT i = 0; i < count; i++) {
                 wchar_t path[MAX_PATH];
                 if (DragQueryFileW(drop, i, path, MAX_PATH) == 0) continue;
                 DWORD attrs = GetFileAttributesW(path);
                 if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                if (hed && MdPaste_InsertImageFile(hed, path)) continue;
                 OpenFileByPath(path);
             }
             DragFinish(drop);

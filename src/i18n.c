@@ -191,6 +191,8 @@ static const wchar_t* const kStr[UI_LANG_COUNT][STR_COUNT] = {
         L"YAML 格式化",
         L"当前内容为空，没有可处理的 YAML。",
         L"文档过大（超过 %d MB），YAML 工具仅支持较小的文档。",
+        L"无法保存图片到：\n%s",
+        L"未命名.md",
     },
     {
         L"ETON",
@@ -379,6 +381,8 @@ static const wchar_t* const kStr[UI_LANG_COUNT][STR_COUNT] = {
         L"Format YAML",
         L"The content is empty; there is no YAML to process.",
         L"The document is too large (over %d MB) for the YAML tools.",
+        L"Could not save the image to:\n%s",
+        L"Untitled.md",
     },
 };
 const wchar_t* T(StrId id) {
