@@ -24,6 +24,7 @@ typedef struct {
     BOOL prevText;
     int fence;
     char fenceChar;
+    int fenceLen;
 } ScanSt;
 static BOOL ScanFlush(ScanSt* c, int end) {
     if (c->run < 0) return TRUE;
@@ -96,7 +97,9 @@ int MdEditScanBlocks(const char* s, int len, MdSrcBlock** out) {
             if (!blank && s[p] == c.fenceChar) {
                 int q = p;
                 while (q < ce && s[q] == c.fenceChar) q++;
-                if (q - p >= 3) {
+                int runLen = q - p;
+                while (q < ce && (s[q] == ' ' || s[q] == '\t')) q++;
+                if (q >= ce && runLen >= c.fenceLen) {
                     c.v = BlkPush(c.v, &c.n, &c.cap, c.fence, endnl);
                     if (!c.v) return 0;
                     c.fence = -1;
@@ -114,11 +117,14 @@ int MdEditScanBlocks(const char* s, int len, MdSrcBlock** out) {
             char c0 = s[p];
             BOOL isFence = FALSE;
             BOOL isHeading = FALSE;
+            int fenceLen = 0;
             if ((c0 == '`' || c0 == '~') && indent <= 3) {
                 int q = p;
                 while (q < ce && s[q] == c0) q++;
-                if (q - p >= 3 && (q >= ce || s[q] == ' ' || s[q] == '\t'))
-                    isFence = TRUE;
+                fenceLen = q - p;
+                isFence = fenceLen >= 3;
+                for (int r = q; isFence && r < ce; r++)
+                    if (c0 == '`' && s[r] == '`') isFence = FALSE;
             } else if (c0 == '#' && indent <= 3) {
                 int q = p;
                 while (q < ce && s[q] == '#') q++;
@@ -153,6 +159,7 @@ int MdEditScanBlocks(const char* s, int len, MdSrcBlock** out) {
                 if (!ScanFlush(&c, ls)) return 0;
                 c.fence = ls;
                 c.fenceChar = c0;
+                c.fenceLen = fenceLen;
             } else if (isHeading) {
                 if (!ScanFlush(&c, ls)) return 0;
                 c.v = BlkPush(c.v, &c.n, &c.cap, ls, endnl);

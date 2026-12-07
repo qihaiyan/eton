@@ -2444,7 +2444,9 @@ static int DocHEstimate(void) {
 }
 static void ClampScroll(void);
 static void DocWUpdate(void);
+static unsigned s_layGen;
 static void LayoutBegin(void) {
+    s_layGen++;
     ItemResetAll();
     V.layIdx = 0;
     V.layY = UI_Scale(16);
@@ -2956,7 +2958,7 @@ static void ScrollBy(int dy) {
         InvalidateRect(V.hwnd, NULL, FALSE);
         if (g_mdSplit && !g_mdSyncLock) {
             g_mdSyncLock = TRUE;
-            Editor_SyncScrollFromPreview(MdView_GetScrollFraction());
+            MdView_SyncScrollFromPreview();
             g_mdSyncLock = FALSE;
         }
     }
@@ -3045,8 +3047,13 @@ static MdBlock* HeadFind(MdBlock* b, int anchor, const wchar_t* slug) {
     }
     return NULL;
 }
+static BOOL SyncJumpToBlockAtY(int y);
 static void TocScroll(const wchar_t* anchor) {
     if (!V.root || !anchor[0]) return;
+    if (SyncViewStale()) {
+        MdView_SoftRefresh();
+        if (!V.root) return;
+    }
     int id = 0;
     wchar_t slug[256] = L"";
     if (anchor[0] == L'.' && iswdigit(anchor[1])) {
@@ -3061,12 +3068,13 @@ static void TocScroll(const wchar_t* anchor) {
     MdBlock* h = HeadFind(V.root, id, slug);
     if (!h || h->anchorY < 0) return;
     V.scrollX = 0;
+    if (g_mdSplit && SyncJumpToBlockAtY(h->anchorY)) return;
     V.scrollY = h->anchorY - UI_Scale(16);
     ClampScroll();
     InvalidateRect(V.hwnd, NULL, FALSE);
     if (g_mdSplit && !g_mdSyncLock) {
         g_mdSyncLock = TRUE;
-        Editor_SyncScrollFromPreview(MdView_GetScrollFraction());
+        MdView_SyncScrollFromPreview();
         g_mdSyncLock = FALSE;
     }
 }
@@ -3460,6 +3468,439 @@ static int LastContentBottom(void) {
         if (V.items[i].rc.bottom > b) b = V.items[i].rc.bottom;
     return b;
 }
+typedef struct { int line0, lines; } MdSyncBlk;
+static MdSyncBlk* s_syncBlk;
+static int s_syncDoc = -1, s_syncN, s_syncAnchor = -1;
+static unsigned s_syncGen, s_anchorGen, s_anchorLay;
+static HWND SyncEditHwnd(void) {
+    if (!V.hwnd || !MdView_IsVisible() || V.docIdx < 0 || V.docIdx >= g_docCount ||
+        V.docIdx != g_curDoc) return NULL;
+    return g_docs[V.docIdx].hwndEdit;
+}
+static BOOL SyncViewStale(void) {
+    return V.modGen != g_docs[V.docIdx].modGen;
+}
+static int SyncMaxScroll(void) {
+    int ms = V.docH - V.clientH;
+    return ms > 0 ? ms : 0;
+}
+static void SyncEditorSpan(HWND hed, int* maxFirst) {
+    int total = (int)SendMessage(hed, SCI_GETLINECOUNT, 0, 0);
+    int all = total > 0 ? (int)SendMessage(hed, SCI_VISIBLEFROMDOCLINE, total - 1, 0) +
+                          (int)SendMessage(hed, SCI_WRAPCOUNT, total - 1, 0) : 1;
+    int span = all - (int)SendMessage(hed, SCI_LINESONSCREEN, 0, 0);
+    *maxFirst = span > 0 ? span : 0;
+}
+static int SyncFallbackY(HWND hed, int firstV) {
+    int maxFirst = 0;
+    SyncEditorSpan(hed, &maxFirst);
+    double frac = maxFirst > 0 ? (double)firstV / (double)maxFirst : 0.0;
+    if (frac > 1.0) frac = 1.0;
+    return (int)(frac * (double)SyncMaxScroll() + 0.5);
+}
+static int SyncFallbackLine(HWND hed, int y) {
+    int maxFirst = 0;
+    SyncEditorSpan(hed, &maxFirst);
+    int ms = SyncMaxScroll();
+    int firstV = ms > 0 ? (int)((double)y / (double)ms * (double)maxFirst + 0.5) : 0;
+    return firstV > maxFirst ? maxFirst : firstV;
+}
+enum { SIG_NEEDLE = 12, SIG_HAY = 232, SIG_LOOK = 48 };
+static void SigPushChar(wchar_t* need, int* nn, wchar_t c) {
+    if (c >= L'A' && c <= L'Z') c = (wchar_t)(c + 32);
+    if ((c >= L'a' && c <= L'z') || (c >= L'0' && c <= L'9') || c >= 0x80) need[(*nn)++] = c;
+}
+static void SigNeedle(wchar_t* need, int* nn, const MdBlock* b) {
+    if (!b || *nn >= SIG_NEEDLE) return;
+    switch (b->type) {
+        case MDB_CODE:
+        case MDB_HTML:
+            for (int k = 0; b->code && k < b->codeLen && *nn < SIG_NEEDLE; k++)
+                SigPushChar(need, nn, b->code[k]);
+            break;
+        case MDB_TABLE:
+            for (int c = 0; b->cells && c < b->nCols && *nn < SIG_NEEDLE; c++)
+                SigNeedle(need, nn, b->cells[c]);
+            break;
+        case MDB_UL:
+        case MDB_OL:
+            if (b->nChildren > 0) SigNeedle(need, nn, b->children[0]);
+            break;
+        case MDB_QUOTE:
+        case MDB_LI:
+            for (int k = 0; k < b->nChildren && *nn < SIG_NEEDLE; k++)
+                SigNeedle(need, nn, b->children[k]);
+            break;
+        case MDB_TOC:
+            SigPushChar(need, nn, L't');
+            SigPushChar(need, nn, L'o');
+            SigPushChar(need, nn, L'c');
+            break;
+        case MDB_HR:
+            break;
+        default:
+            for (int k = 0; k < b->nRuns && *nn < SIG_NEEDLE; k++) {
+                const wchar_t* t = b->runs[k].text;
+                for (int q = 0; t && t[q] && *nn < SIG_NEEDLE; q++)
+                    SigPushChar(need, nn, t[q]);
+            }
+    }
+}
+static void SigHay(char* hay, const char* s, int start, int end) {
+    int n = 0, p = start;
+    while (p < end && (s[p] == ' ' || s[p] == '\t')) p++;
+    if (p + 3 <= end && (s[p] == '`' || s[p] == '~') && s[p] == s[p + 1] && s[p] == s[p + 2]) {
+        while (p < end && s[p] != '\n') p++;
+        if (p < end) p++;
+    }
+    for (; p < end && n < SIG_HAY - 1; p++) {
+        unsigned char c = (unsigned char)s[p];
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c + 32);
+        if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80) hay[n++] = (char)c;
+    }
+    hay[n] = 0;
+}
+static BOOL SigMatch(const wchar_t* need, int nn, const char* hay, BOOL emptyStrict) {
+    if (nn == 0) return !emptyStrict || hay[0] == 0;
+    char nd[SIG_NEEDLE * 4 + 1];
+    int nl = 0;
+    for (int k = 0; k < nn; k++) {
+        unsigned int c = (unsigned int)need[k];
+        if (c < 0x80) {
+            nd[nl++] = (char)c;
+        } else if (c < 0x800) {
+            nd[nl++] = (char)(0xC0 | (c >> 6));
+            nd[nl++] = (char)(0x80 | (c & 0x3F));
+        } else {
+            nd[nl++] = (char)(0xE0 | (c >> 12));
+            nd[nl++] = (char)(0x80 | ((c >> 6) & 0x3F));
+            nd[nl++] = (char)(0x80 | (c & 0x3F));
+        }
+    }
+    nd[nl] = 0;
+    if (nn < 4) {
+        for (int p = 0; p <= 8 && hay[p]; p++)
+            if (strncmp(hay + p, nd, (size_t)nl) == 0) return TRUE;
+        return FALSE;
+    }
+    int hp = 0;
+    for (int k = 0; k < nl; ) {
+        int cl = (nd[k] & 0x80) ? ((((unsigned char)nd[k]) & 0xF0) == 0xE0 ? 3 : 2) : 1;
+        int found = -1;
+        for (int p = hp; p <= hp + 64 && hay[p]; p++)
+            if (strncmp(hay + p, nd + k, (size_t)cl) == 0) { found = p; break; }
+        if (found < 0) return FALSE;
+        hp = found + cl;
+        k += cl;
+    }
+    return TRUE;
+}
+static BOOL SyncAlign(const char* u8, const MdSrcBlock* bs, int cnt, int* span) {
+    int n = V.root->nChildren, i = 0, j = 0, solo = 0;
+    BOOL ok = TRUE;
+    wchar_t* need = (wchar_t*)calloc((size_t)n, (SIG_NEEDLE + 1) * sizeof(wchar_t));
+    int* nlen = (int*)calloc((size_t)n, sizeof(int));
+    char hay[SIG_HAY];
+    if (!need || !nlen) ok = FALSE;
+    for (int k = 0; ok && k < n; k++) nlen[k] = -1;
+    while (ok && i < n && j < cnt) {
+        int k1 = 0, k2 = 0;
+        if (nlen[i] < 0) {
+            nlen[i] = 0;
+            SigNeedle(need + (size_t)i * (SIG_NEEDLE + 1), &nlen[i], V.root->children[i]);
+        }
+        const MdBlock* bi = V.root->children[i];
+        const wchar_t* nd = need + (size_t)i * (SIG_NEEDLE + 1);
+        BOOL strict = bi->type == MDB_HR;
+        SigHay(hay, u8, bs[j].start, bs[j].end);
+        if (SigMatch(nd, nlen[i], hay, strict)) {
+            span[2 * i] = j;
+            span[2 * i + 1] = j;
+            i++;
+            j++;
+            solo++;
+            continue;
+        }
+        for (int k = 1; k <= SIG_LOOK && j + k < cnt; k++) {
+            SigHay(hay, u8, bs[j + k].start, bs[j + k].end);
+            if (SigMatch(nd, nlen[i], hay, strict)) { k1 = k; break; }
+        }
+        SigHay(hay, u8, bs[j].start, bs[j].end);
+        for (int k = 1; k <= SIG_LOOK && i + k < n; k++) {
+            int t = i + k;
+            if (nlen[t] < 0) {
+                nlen[t] = 0;
+                SigNeedle(need + (size_t)t * (SIG_NEEDLE + 1), &nlen[t], V.root->children[t]);
+            }
+            if (SigMatch(need + (size_t)t * (SIG_NEEDLE + 1), nlen[t], hay,
+                         V.root->children[t]->type == MDB_HR)) {
+                k2 = k;
+                break;
+            }
+        }
+        if (i == n - 1 || j == cnt - 1) {
+            for (; i < n; i++) {
+                span[2 * i] = j;
+                span[2 * i + 1] = cnt - 1;
+            }
+            break;
+        }
+        if (k1 && (!k2 || k1 <= k2)) {
+            span[2 * i] = j;
+            span[2 * i + 1] = j + k1;
+            i++;
+            j += k1 + 1;
+        } else if (k2) {
+            int prev = j > 0 ? j - 1 : 0;
+            for (int t = 0; t < k2; t++) {
+                span[2 * (i + t)] = prev;
+                span[2 * (i + t) + 1] = prev;
+            }
+            i += k2;
+        } else if (i == 0 || j == 0) {
+            span[2 * i] = 0;
+            span[2 * i + 1] = j;
+            i++;
+            j++;
+        } else {
+            ok = FALSE;
+        }
+    }
+    if (ok) {
+        for (; i < n; i++) {
+            span[2 * i] = cnt;
+            span[2 * i + 1] = cnt - 1;
+        }
+        if (n > 0 && j < cnt) span[2 * (n - 1) + 1] = cnt - 1;
+        ok = solo * 4 >= n * 3;
+    }
+    free(need);
+    free(nlen);
+    return ok;
+}
+static void SyncRangeLines(HWND hed, const char* u8, int start, int end, int* line0, int* lines) {
+    int nl = 0;
+    for (int k = start; k < end; k++)
+        if (u8[k] == '\n') nl++;
+    int t = end - 1;
+    while (t >= start && (u8[t] == '\n' || u8[t] == '\r')) {
+        if (u8[t] == '\n') nl--;
+        t--;
+    }
+    *line0 = (int)SendMessage(hed, SCI_LINEFROMPOSITION, start, 0);
+    *lines = nl + 1;
+}
+static MdSyncBlk* SyncBlks(HWND hed) {
+    int doc = V.docIdx, n = MdView_BlockCount();
+    if (n <= 0 || !V.root) return NULL;
+    if (s_syncDoc == doc && s_syncGen == g_docs[doc].modGen && s_syncN == n)
+        return s_syncBlk;
+    DWORD len = 0;
+    char* u8 = Editor_GetTextUtf8(doc, &len);
+    if (!u8) return NULL;
+    MdSrcBlock* bs = NULL;
+    int cnt = MdEditScanBlocks(u8, (int)len, &bs);
+    MdSyncBlk* sb = NULL;
+    int* span = NULL;
+    if (cnt > 0 && bs) {
+        if (cnt != n) {
+            span = (int*)malloc((size_t)n * 2 * sizeof(int));
+            if (!span || !SyncAlign(u8, bs, cnt, span)) {
+                free(span);
+                span = NULL;
+                cnt = 0;
+            }
+        }
+        if (cnt > 0) {
+            sb = (MdSyncBlk*)malloc((size_t)n * sizeof(MdSyncBlk));
+            if (sb) {
+                int total = (int)SendMessage(hed, SCI_GETLINECOUNT, 0, 0);
+                for (int i = 0; i < n; i++) {
+                    int a = span ? span[2 * i] : i, b = span ? span[2 * i + 1] : i;
+                    if (a >= cnt) {
+                        sb[i].line0 = (int)SendMessage(hed, SCI_LINEFROMPOSITION,
+                                                       bs[cnt - 1].end, 0);
+                        sb[i].lines = total > sb[i].line0 ? total - sb[i].line0 : 0;
+                    } else {
+                        SyncRangeLines(hed, u8, bs[a].start, bs[b].end,
+                                       &sb[i].line0, &sb[i].lines);
+                    }
+                }
+            }
+        }
+    }
+    free(span);
+    free(bs);
+    free(u8);
+    free(s_syncBlk);
+    s_syncBlk = sb;
+    s_syncDoc = doc;
+    s_syncGen = g_docs[doc].modGen;
+    s_syncN = n;
+    return sb;
+}
+static void SyncBlockDisp(HWND hed, const MdSyncBlk* b, int* v0, int* v1) {
+    int total = (int)SendMessage(hed, SCI_GETLINECOUNT, 0, 0);
+    int last = b->line0 + b->lines - 1;
+    *v0 = (int)SendMessage(hed, SCI_VISIBLEFROMDOCLINE, b->line0, 0);
+    if (last + 1 < total)
+        *v1 = (int)SendMessage(hed, SCI_VISIBLEFROMDOCLINE, last + 1, 0);
+    else
+        *v1 = (int)SendMessage(hed, SCI_VISIBLEFROMDOCLINE, last, 0) +
+              (int)SendMessage(hed, SCI_WRAPCOUNT, last, 0);
+    if (*v1 <= *v0) *v1 = *v0 + 1;
+}
+static int SyncYForLine(HWND hed, int firstV) {
+    MdSyncBlk* sb = SyncBlks(hed);
+    if (!sb || V.clientH <= 0 || V.clientW <= 0) return -1;
+    int docLine = (int)SendMessage(hed, SCI_DOCLINEFROMVISIBLE, firstV, 0);
+    if (docLine <= 0) return 0;
+    int n = s_syncN, i = n - 1;
+    for (int k = 0; k < n; k++)
+        if (docLine < sb[k].line0 + sb[k].lines) { i = k; break; }
+    while (!V.layDone && V.layIdx <= i) LayoutEnsure(V.layY + 1);
+    int top, bot, y = -1;
+    if (docLine < sb[i].line0) {
+        for (int j = i - 1; j >= 0; j--)
+            if (BlockYRange(j, &top, &bot)) { y = bot; break; }
+        if (y < 0) y = 0;
+    } else if (docLine >= sb[i].line0 + sb[i].lines) {
+        y = BlockYRange(i, &top, &bot) ? bot : LastContentBottom();
+    } else if (BlockYRange(i, &top, &bot)) {
+        int v0, v1;
+        SyncBlockDisp(hed, &sb[i], &v0, &v1);
+        int offV = firstV - v0;
+        if (offV < 0) offV = 0;
+        if (offV >= v1 - v0) offV = v1 - v0 - 1;
+        y = top + (bot - top) * offV / (v1 - v0);
+    } else {
+        for (int j = i + 1; j < n; j++)
+            if (BlockYRange(j, &top, &bot)) { y = top; break; }
+        if (y < 0) y = LastContentBottom();
+    }
+    LayoutEnsure(y + V.clientH);
+    if (y < 0) y = 0;
+    if (y > SyncMaxScroll()) y = SyncMaxScroll();
+    return y;
+}
+static int SyncLineForY(HWND hed, int y, int* firstV) {
+    MdSyncBlk* sb = SyncBlks(hed);
+    if (!sb) return -1;
+    LayoutEnsure(y + 1);
+    int n = s_syncN, blk = -1;
+    for (int k = 0; k < V.nItems; k++) {
+        int b = V.items[k].blk;
+        if (b >= 0 && b < n && V.items[k].rc.bottom > y) { blk = b; break; }
+    }
+    int total = (int)SendMessage(hed, SCI_GETLINECOUNT, 0, 0);
+    if (blk < 0) {
+        *firstV = (int)SendMessage(hed, SCI_VISIBLEFROMDOCLINE,
+                                  sb[n - 1].line0 + sb[n - 1].lines - 1, 0);
+        return 1;
+    }
+    int top, bot;
+    if (BlockYRange(blk, &top, &bot) && y >= top) {
+        int v0, v1;
+        SyncBlockDisp(hed, &sb[blk], &v0, &v1);
+        int offV = bot > top ? (int)((double)(y - top) / (double)(bot - top) * (double)(v1 - v0)) : 0;
+        if (offV >= v1 - v0) offV = v1 - v0 - 1;
+        *firstV = v0 + offV;
+        return 1;
+    }
+    int line = blk > 0 ? sb[blk - 1].line0 + sb[blk - 1].lines : 0;
+    if (line >= sb[blk].line0 || line >= total) line = sb[blk].line0 - 1;
+    if (line < 0) line = 0;
+    *firstV = (int)SendMessage(hed, SCI_VISIBLEFROMDOCLINE, line, 0);
+    return 1;
+}
+void MdView_SyncInvalidate(void) {
+    s_syncAnchor = -1;
+}
+void MdView_SyncScrollFromEdit(void) {
+    HWND hed = SyncEditHwnd();
+    if (!hed || V.clientH <= 0 || V.clientW <= 0) return;
+    int firstV = (int)SendMessage(hed, SCI_GETFIRSTVISIBLELINE, 0, 0);
+    if (firstV == s_syncAnchor && s_anchorGen == g_docs[V.docIdx].modGen &&
+        s_anchorLay == s_layGen) return;
+    s_syncAnchor = firstV;
+    s_anchorGen = g_docs[V.docIdx].modGen;
+    s_anchorLay = s_layGen;
+    int y = SyncYForLine(hed, firstV);
+    if (y < 0) {
+        if (SyncViewStale()) return;
+        y = SyncFallbackY(hed, firstV);
+    }
+    if (y != V.scrollY) {
+        V.scrollY = y;
+        InvalidateRect(V.hwnd, NULL, FALSE);
+    }
+}
+void MdView_SyncScrollFromPreview(void) {
+    HWND hed = SyncEditHwnd();
+    if (!hed) return;
+    int firstV = 0;
+    if (SyncLineForY(hed, V.scrollY, &firstV) < 0) firstV = SyncFallbackLine(hed, V.scrollY);
+    g_mdSyncLock = TRUE;
+    SendMessage(hed, SCI_SETFIRSTVISIBLELINE, firstV, 0);
+    g_mdSyncLock = FALSE;
+    s_syncAnchor = (int)SendMessage(hed, SCI_GETFIRSTVISIBLELINE, 0, 0);
+    s_anchorGen = g_docs[V.docIdx].modGen;
+    s_anchorLay = s_layGen;
+}
+void MdView_EditorJump(int docLine) {
+    HWND hed = SyncEditHwnd();
+    if (!hed) return;
+    if (SyncViewStale()) MdView_SoftRefresh();
+    int maxFirst = 0;
+    SyncEditorSpan(hed, &maxFirst);
+    int firstV = (int)SendMessage(hed, SCI_VISIBLEFROMDOCLINE, docLine, 0);
+    if (firstV > maxFirst) firstV = maxFirst;
+    g_mdSyncLock = TRUE;
+    SendMessage(hed, SCI_SETFIRSTVISIBLELINE, firstV, 0);
+    g_mdSyncLock = FALSE;
+    s_syncAnchor = -1;
+    MdView_SyncScrollFromEdit();
+}
+static void SyncThumbSnap(void) {
+    HWND hed = SyncEditHwnd();
+    if (!hed || s_syncAnchor < 0) return;
+    int y = SyncYForLine(hed, s_syncAnchor);
+    if (y >= 0 && y != V.scrollY) {
+        V.scrollY = y;
+        InvalidateRect(V.hwnd, NULL, FALSE);
+    }
+}
+void MdView_ScrollToLine(int docLine) {
+    HWND hed = SyncEditHwnd();
+    if (!hed) return;
+    if (SyncViewStale()) MdView_SoftRefresh();
+    int y = SyncYForLine(hed, (int)SendMessage(hed, SCI_VISIBLEFROMDOCLINE, docLine, 0));
+    if (y < 0) {
+        int total = (int)SendMessage(hed, SCI_GETLINECOUNT, 0, 0);
+        double frac = total > 1 ? (double)docLine / (double)(total - 1) : 0.0;
+        y = (int)(frac * (double)SyncMaxScroll() + 0.5);
+    } else if (y > UI_Scale(16)) {
+        y -= UI_Scale(16);
+    }
+    if (y > SyncMaxScroll()) y = SyncMaxScroll();
+    V.scrollY = y;
+    s_syncAnchor = -1;
+    InvalidateRect(V.hwnd, NULL, FALSE);
+}
+static BOOL SyncJumpToBlockAtY(int y) {
+    HWND hed = SyncEditHwnd();
+    MdSyncBlk* sb = hed ? SyncBlks(hed) : NULL;
+    if (!sb) return FALSE;
+    LayoutEnsure(y + 1);
+    int blk = -1;
+    for (int k = 0; k < V.nItems; k++) {
+        int b = V.items[k].blk;
+        if (b >= 0 && b < s_syncN && V.items[k].rc.bottom > y) { blk = b; break; }
+    }
+    if (blk < 0) return FALSE;
+    MdView_EditorJump(sb[blk].line0);
+    return TRUE;
+}
 static BOOL OverlayRectFromY(int y0, int y1, RECT* out) {
     RECT rc; GetWindowRect(V.hwnd, &rc);
     POINT tl = { rc.left, rc.top };
@@ -3587,6 +4028,10 @@ static LRESULT CALLBACK MdViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             V.clientH = HIWORD(lp);
             if (V.clientW != V.lastLayoutW) LayoutAll();
             else { ClampScroll(); InvalidateRect(hwnd, NULL, FALSE); }
+            if (g_mdSplit) {
+                s_syncAnchor = -1;
+                MdView_SyncScrollFromEdit();
+            }
             return 0;
         case WM_MOUSEWHEEL: {
             static int acc = 0;
@@ -3707,20 +4152,9 @@ static LRESULT CALLBACK MdViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 InvalidateRect(hwnd, NULL, FALSE);
                 if (g_mdSplit && !g_mdSyncLock) {
                     g_mdSyncLock = TRUE;
-                    double achieved = Editor_SyncScrollFromPreview(MdView_GetScrollFraction());
+                    MdView_SyncScrollFromPreview();
+                    SyncThumbSnap();
                     g_mdSyncLock = FALSE;
-                    if (achieved >= 0.0) {
-                        int ms = V.docH - V.clientH;
-                        if (ms > 0) {
-                            int y2 = (int)(achieved * ms + 0.5);
-                            if (y2 < 0) y2 = 0;
-                            if (y2 > ms) y2 = ms;
-                            if (y2 != V.scrollY) {
-                                V.scrollY = y2;
-                                InvalidateRect(hwnd, NULL, FALSE);
-                            }
-                        }
-                    }
                 }
                 return 0;
             }
@@ -3850,8 +4284,10 @@ static LRESULT CALLBACK MdViewProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     BOOL wasAll = SelHasText() && PosCmp(V.selAnchor, z) == 0;
                     int save = V.scrollY;
                     LoadContentEx(V.docIdx, TRUE);
-                    V.scrollY = save;
-                    ClampScroll();
+                    if (!g_mdSplit) {
+                        V.scrollY = save;
+                        ClampScroll();
+                    }
                     if (wasAll) SelectAllDoc();
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
@@ -3895,6 +4331,7 @@ static void LoadContentEx(int index, BOOL force) {
         V.root && V.modGen == g_docs[index].modGen)
         return;
     s_imgGen++;
+    s_syncAnchor = -1;
     if (V.root) { BlkFree(V.root); V.root = NULL; }
     ItemResetAll();
     V.scrollY = 0;
@@ -3915,6 +4352,7 @@ static void LoadContentEx(int index, BOOL force) {
     }
     LayoutAll();
     ImgSweep();
+    if (g_mdSplit) MdView_SyncScrollFromEdit();
 }
 static void LoadContent(int index) {
     LoadContentEx(index, FALSE);
@@ -3923,7 +4361,7 @@ const MdBlock* MdView_EnsureDocModel(void) {
     if (!V.hwnd || g_curDoc < 0 || g_curDoc >= g_docCount) return NULL;
     int saveScroll = V.scrollY;
     LoadContent(g_curDoc);
-    V.scrollY = saveScroll;
+    if (!g_mdSplit) V.scrollY = saveScroll;
     return V.root;
 }
 const MdFonts* MdView_DocFonts(HDC hdc) {
@@ -3975,6 +4413,10 @@ void MdView_OnActivate(void) {
     }
     if (show && !g_mdSplit && hed) ShowWindow(hed, SW_HIDE);
     if (show) InvalidateRect(V.hwnd, NULL, FALSE);
+    if (show && g_mdSplit) {
+        s_syncAnchor = -1;
+        MdView_SyncScrollFromEdit();
+    }
 }
 void MdView_Toggle(void) {
     if (g_curDoc < 0 || g_curDoc >= g_docCount) return;
@@ -3989,24 +4431,15 @@ void MdView_ToggleSplit(void) {
     if (g_curDoc < 0 || g_curDoc >= g_docCount) return;
     if (g_docs[g_curDoc].lang != LANG_MD) return;
     if (MdEdit_Active()) MdEdit_Commit(TRUE);
+    int keepY = g_docs[g_curDoc].previewOn && MdView_IsVisible() ? V.scrollY : -1;
     g_mdSplit = !g_mdSplit;
     if (g_mdSplit) g_docs[g_curDoc].previewOn = FALSE;
     MdView_OnActivate();
-}
-double MdView_GetScrollFraction(void) {
-    int maxScroll = V.docH - V.clientH;
-    if (maxScroll <= 0) return 0.0;
-    return (double)V.scrollY / maxScroll;
-}
-void MdView_SyncScrollFromEdit(double frac) {
-    if (!V.hwnd || !MdView_IsVisible()) return;
-    int maxScroll = V.docH - V.clientH;
-    if (maxScroll <= 0) return;
-    int y = (int)(frac * maxScroll + 0.5);
-    if (y < 0) y = 0;
-    if (y > maxScroll) y = maxScroll;
-    if (y != V.scrollY) {
-        V.scrollY = y;
+    if (keepY >= 0 && MdView_IsVisible()) {
+        LayoutEnsure(keepY + V.clientH);
+        V.scrollY = keepY;
+        ClampScroll();
+        MdView_SyncScrollFromPreview();
         InvalidateRect(V.hwnd, NULL, FALSE);
     }
 }
@@ -4031,6 +4464,8 @@ void MdView_SoftRefresh(void) {
     int save = V.scrollY;
     MdView_RefreshIfActive(V.docIdx);
     V.scrollY = save;
+    s_syncAnchor = -1;
+    if (g_mdSplit) MdView_SyncScrollFromEdit();
     ClampScroll();
     LayoutEnsure(V.scrollY + V.clientH + UI_Scale(64));
     InvalidateRect(V.hwnd, NULL, FALSE);

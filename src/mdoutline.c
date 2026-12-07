@@ -198,11 +198,8 @@ static void JumpTo(int idx) {
     EnsureVisible(idx);
     InvalidateRect(O.hwnd, NULL, FALSE);
     if (MdView_IsVisible()) {
-        int total = (int)SendMessage(d->hwndEdit, SCI_GETLINECOUNT, 0, 0);
-        double frac = total > 1 ? (double)O.ents[idx].line / (double)(total - 1) : 0.0;
-        if (frac < 0) frac = 0;
-        if (frac > 1) frac = 1;
-        MdView_SyncScrollFromEdit(frac);
+        if (g_mdSplit) MdView_EditorJump(O.ents[idx].line);
+        else MdView_ScrollToLine(O.ents[idx].line);
     }
     if (!MdView_IsVisible() || g_mdSplit)
         SetFocus(d->hwndEdit);

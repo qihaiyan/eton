@@ -1,5 +1,5 @@
 @echo off
-REM Build Scintilla 5.6.9 + Lexilla 5.5.5 static libs. ASCII only (cmd codepage).
+REM Build Scintilla 5.7.0 + Lexilla 5.6.0 static libs. ASCII only (cmd codepage).
 REM Usage: make-deps.cmd <src-root> <out-dir>
 setlocal
 set "SRC=%~1"

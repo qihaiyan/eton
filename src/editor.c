@@ -701,6 +701,7 @@ void Editor_Layout(void) {
     int olw = tw + (MdOutline_IsVisible() ? MdOutline_Width() : 0);
     if (olw - tw) MdOutline_OnLayout(tw, top, olw - tw, h);
     if (MdView_IsVisible() && g_mdSplit) {
+        MdView_SyncInvalidate();
         int sbw = ScrollBars_Thickness();
         int pad = g_showGutter ? 0 : UI_Scale(EDIT_SIDE_PAD_96);
         int avail = cx - olw;
@@ -812,19 +813,8 @@ void Editor_OnNotify(LPARAM lp) {
                 (WPARAM)SendMessage(ched, SCI_GETCURRENTPOS, 0, 0), 0));
         }
         if (g_mdSplit && MdView_IsVisible() && !g_mdSyncLock &&
-            (scn->updated & (SC_UPDATE_V_SCROLL | SC_UPDATE_SELECTION))) {
-            int first = (int)SendMessage(hed, SCI_GETFIRSTVISIBLELINE, 0, 0);
-            int total = ScrollBars_TotalLines(hed);
-            int page = (int)SendMessage(hed, SCI_LINESONSCREEN, 0, 0);
-            int span = total - page;
-            if (span <= 0) span = 1;
-            double frac = (double)first / span;
-            if (frac < 0) frac = 0;
-            if (frac > 1) frac = 1;
-            g_mdSyncLock = TRUE;
-            MdView_SyncScrollFromEdit(frac);
-            g_mdSyncLock = FALSE;
-        }
+            (scn->updated & (SC_UPDATE_V_SCROLL | SC_UPDATE_SELECTION)))
+            MdView_SyncScrollFromEdit();
     } else if (scn->nmhdr.code == SCN_ZOOM) {
         int z = (int)SendMessage(hed, SCI_GETZOOM, 0, 0);
         if (z) {
@@ -1075,18 +1065,4 @@ void Editor_GotoBookmark(int index, BOOL next) {
 }
 BOOL DiskWriteTimePublic(const wchar_t* path, FILETIME* ft) {
     return DiskWriteTime(path, ft);
-}
-double Editor_SyncScrollFromPreview(double frac) {
-    if (g_curDoc < 0 || g_curDoc >= g_docCount) return -1.0;
-    HWND hed = g_docs[g_curDoc].hwndEdit;
-    if (!hed || !IsWindowVisible(hed)) return -1.0;
-    int total = (int)SendMessage(hed, SCI_GETLINECOUNT, 0, 0);
-    int page = (int)SendMessage(hed, SCI_LINESONSCREEN, 0, 0);
-    int span = total - page;
-    if (span <= 0) return -1.0;
-    int line = (int)(frac * span + 0.5);
-    if (line < 0) line = 0;
-    if (line > span) line = span;
-    SendMessage(hed, SCI_SETFIRSTVISIBLELINE, line, 0);
-    return (double)line / span;
 }
