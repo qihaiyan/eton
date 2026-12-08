@@ -4450,6 +4450,10 @@ void MdView_OnLayout(int x, int y, int w, int h) {
 void MdView_OnDpiChanged(void) {
     FontsFree();
     LayoutAll();
+    if (g_mdSplit) {
+        s_syncAnchor = -1;
+        MdView_SyncScrollFromEdit();
+    }
 }
 void MdView_OnThemeChange(void) {
     InvalidateRect(V.hwnd, NULL, FALSE);
@@ -4458,6 +4462,10 @@ void MdView_OnZoom(void) {
     if (!MdView_IsVisible()) return;
     FontsFree();
     LayoutAll();
+    if (g_mdSplit) {
+        s_syncAnchor = -1;
+        MdView_SyncScrollFromEdit();
+    }
 }
 void MdView_SoftRefresh(void) {
     if (!V.hwnd || V.docIdx < 0 || V.docIdx >= g_docCount) return;
