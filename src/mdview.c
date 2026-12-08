@@ -78,6 +78,7 @@ static void SelReset(void) {
 }
 static BOOL SelHasText(void);
 static BOOL SelPointCovered(int item, int line, int frag);
+static BOOL SelLineCovered(int item, int line);
 static void SelFragRange(int item, int line, int frag, int len, int* a, int* b);
 typedef void* GpImage;
 typedef void* GpGraphics;
@@ -1627,9 +1628,11 @@ static int WrapRuns(HDC hdc, MdRun* runs, int nRuns, int avail, int role,
     MdLine* lines = NULL; int nL = 0, capL = 0;
     MdFrag* fr = NULL; int nF = 0, capF = 0;
     int x = 0, lineH = 0, asc = 0, maxBot = 0;
+    BOOL wordOnRow = FALSE;
     HFONT curFont = NULL;
     TEXTMETRICW curTm; ZeroMemory(&curTm, sizeof(curTm));
     int spaceW = 0;
+    BOOL verbatim = (role == ROLE_MONO);
     TEXTMETRICW bodyTm;
     ZeroMemory(&bodyTm, sizeof(bodyTm));
     {
@@ -1642,6 +1645,7 @@ static int WrapRuns(HDC hdc, MdRun* runs, int nRuns, int avail, int role,
         if (!TmFor(hdc, bfr, &bodyTm)) GetTextMetricsW(hdc, &bodyTm);
         SelectObject(hdc, ofr);
     }
+    int tabW = spaceW * 4;
     for (int i = 0; i <= nT; i++) {
         BOOL flush = (i == nT);
         if (!flush && (toks[i].run->style & STY_BR)) flush = TRUE;
@@ -1649,13 +1653,19 @@ static int WrapRuns(HDC hdc, MdRun* runs, int nRuns, int avail, int role,
         if (!flush) {
             Tok* tk = &toks[i];
             if (tk->space) {
-                if (nF > 0) {
+                int sw = spaceW;
+                if (verbatim) {
+                    sw = 0;
+                    for (int c = 0; c < tk->len; c++)
+                        sw += (tk->s[c] == L'\t') ? tabW - (x + sw) % tabW : spaceW;
+                }
+                if (nF > 0 || verbatim) {
                     MD_GROW(fr, nF, capF, MdFrag);
                     fr[nF].run = tk->run; fr[nF].s = tk->s; fr[nF].len = tk->len;
-                    fr[nF].x = x; fr[nF].w = 0;
+                    fr[nF].x = x; fr[nF].w = verbatim ? sw : 0;
                     fr[nF].dy = 0; fr[nF].asc = 0; fr[nF].h = 0;
                     nF++;
-                    x += spaceW;
+                    x += sw;
                 }
                 continue;
             }
@@ -1666,7 +1676,7 @@ static int WrapRuns(HDC hdc, MdRun* runs, int nRuns, int avail, int role,
                 int mw = mr2->math ? Math_Width(mr2->math) : UI_Scale(60);
                 int ma = mr2->math ? Math_Ascent(mr2->math) : V.fonts.lineH;
                 int mh = mr2->math ? Math_Height(mr2->math) : V.fonts.lineH;
-                if (nF > 0 && x + mw > avail) { flush = TRUE; overflow = TRUE; }
+                if (wordOnRow && x + mw > avail) { flush = TRUE; overflow = TRUE; }
                 else {
                     if (mh > lineH) lineH = mh;
                     if (ma > asc) asc = ma;
@@ -1676,6 +1686,7 @@ static int WrapRuns(HDC hdc, MdRun* runs, int nRuns, int avail, int role,
                     fr[nF].dy = 0; fr[nF].asc = 0; fr[nF].h = 0;
                     nF++;
                     x += mw;
+                    wordOnRow = TRUE;
                     continue;
                 }
             } else {
@@ -1707,7 +1718,7 @@ static int WrapRuns(HDC hdc, MdRun* runs, int nRuns, int avail, int role,
                         tw = sz.cx;
                     }
                 }
-                if (nF > 0 && x + tw > avail) { flush = TRUE; overflow = TRUE; }
+                if (wordOnRow && x + tw > avail) { flush = TRUE; overflow = TRUE; }
                 else {
                     int fdy = 0;
                     if (role == ROLE_BODY && (tk->run->style & (STY_SUP | STY_SUB)))
@@ -1726,25 +1737,29 @@ static int WrapRuns(HDC hdc, MdRun* runs, int nRuns, int avail, int role,
                     fr[nF].dy = fdy; fr[nF].asc = curTm.tmAscent; fr[nF].h = curTm.tmHeight;
                     nF++;
                     x += tw;
+                    wordOnRow = TRUE;
                     continue;
                 }
             }
         }
-        if (nF > 0) {
+        BOOL keepBlank = verbatim && i == nT;
+        if (nF > 0 || keepBlank) {
             while (nF > 0 && fr[nF-1].run->text && fr[nF-1].len > 0 &&
-                   (fr[nF-1].s[0] == L' ')) {
+                   (fr[nF-1].s[0] == L' ' || fr[nF-1].s[0] == L'\t')) {
                 nF--;
             }
-            if (asc + maxBot > lineH) lineH = asc + maxBot;
-            MD_GROW(lines, nL, capL, MdLine);
-            MdLine* ln = &lines[nL++];
-            ln->frags = fr; ln->nF = nF;
-            ln->h = lineH ? lineH : V.fonts.lineH;
-            ln->asc = asc;
-            ln->y = 0;
-            fr = NULL; nF = 0; capF = 0;
+            if (nF > 0 || keepBlank) {
+                if (asc + maxBot > lineH) lineH = asc + maxBot;
+                MD_GROW(lines, nL, capL, MdLine);
+                MdLine* ln = &lines[nL++];
+                ln->frags = fr; ln->nF = nF;
+                ln->h = lineH ? lineH : (verbatim ? bodyTm.tmHeight : V.fonts.lineH);
+                ln->asc = asc;
+                ln->y = 0;
+                fr = NULL; nF = 0; capF = 0;
+            }
         }
-        x = 0; lineH = 0; asc = 0; maxBot = 0;
+        x = 0; lineH = 0; asc = 0; maxBot = 0; wordOnRow = FALSE;
         if (overflow) i--;
     }
     free(toks);
@@ -2684,6 +2699,11 @@ static void PaintContent(HDC hdc, const MdTheme* th, BOOL drawSel) {
                     int lineBot = lineTop + ln->h;
                     if (lineTop >= bot || lineBot <= top) continue;
                     int baseY = it->rc.top + ln->y + ln->asc - V.scrollY;
+                    if (selBr && ln->nF == 0 && SelLineCovered(i, l)) {
+                        RECT sr = { it->rc.left - ox, lineTop - V.scrollY,
+                                    it->rc.right - ox, lineBot - V.scrollY };
+                        FillRect(hdc, &sr, selBr);
+                    }
                     for (int k = 0; k < ln->nF; k++) {
                         MdFrag* fr = &ln->frags[k];
                         MdRun* run = fr->run;
@@ -3103,6 +3123,14 @@ static BOOL SelPointCovered(int item, int line, int frag) {
     SelBounds(&s, &e);
     MdPos p = { item, line, frag, 0 };
     return PosCmp(s, p) <= 0 && PosCmp(e, p) > 0;
+}
+static BOOL SelLineCovered(int item, int line) {
+    if (!V.selActive) return FALSE;
+    MdPos s, e;
+    SelBounds(&s, &e);
+    MdPos ls = { item, line, 0, 0 };
+    MdPos le = { item, line + 1, 0, 0 };
+    return PosCmp(s, ls) <= 0 && PosCmp(e, le) >= 0;
 }
 static void SelFragRange(int item, int line, int frag, int len, int* a, int* b) {
     *a = *b = 0;
